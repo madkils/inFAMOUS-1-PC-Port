@@ -1,0 +1,8 @@
+work/
+deps/
+saida/
+tools-cache/
+tools/ps3tool.py
+config.local.json
+__pycache__/
+*.pyc

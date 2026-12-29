@@ -1,0 +1,55 @@
+{
+ "_source": "Runtime entry offsets (from each blob's start) observed by the inFAMOUSreborn port, ps3recomp/tools/plug_obs.json, MIT License, Copyright (c) 2026 Ned Heller / sp00nznet. Keys = blob index in EBOOT order (tools/lift_relocmods.py --inf1-plugins).",
+ "entries": {
+  "1": [
+   "0x2118",
+   "0x2210",
+   "0x2214",
+   "0x2238",
+   "0x22e8",
+   "0x232c",
+   "0x2350",
+   "0x23e4",
+   "0x2408"
+  ],
+  "3": [
+   "0x3000",
+   "0x3104",
+   "0x3128"
+  ],
+  "4": [
+   "0x3d7c",
+   "0x40dc",
+   "0x4100",
+   "0x41d8",
+   "0x42d4",
+   "0x42f8",
+   "0x43a8"
+  ],
+  "5": [
+   "0x160",
+   "0x284",
+   "0x2a8"
+  ],
+  "6": [
+   "0x8c8",
+   "0x9c4",
+   "0x9e8"
+  ],
+  "8": [
+   "0x658",
+   "0x774",
+   "0x798"
+  ],
+  "9": [
+   "0x458",
+   "0x554",
+   "0x578"
+  ],
+  "12": [
+   "0x113c",
+   "0x1264",
+   "0x1288"
+  ]
+ }
+}

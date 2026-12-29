@@ -54,13 +54,31 @@ São 17 segundos a partir da mesma esquina, em duas gravações separadas: o cam
 
 Achou um erro? Abra uma [issue](../../issues) com o seu processador, placa de vídeo, preset e o que aconteceu.
 
+## Código fonte: compile você mesmo
+Ficou com medo de vírus? O código está todo aqui, e dá para montar o seu próprio Setup:
+
+1. Instale o [Python 3.10+](https://www.python.org/downloads/), o [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/pt-br/downloads/) com C++, o [CMake](https://cmake.org/download/), o [Ninja](https://github.com/ninja-build/ninja/releases) e o [LLVM 23](https://github.com/llvm/llvm-project/releases).
+2. Baixe este repositório (**Code > Download ZIP**) e extraia.
+3. Na pasta, rode `python compilar.py`.
+
+O Setup sai na pasta `saida`. O script baixa o resto (SDL2, glslang, DLSS, FSR 3, Python e a ferramenta que abre os arquivos do PS3, do port de inFAMOUS 2) dos sites oficiais e confere cada download por SHA-256. O seu arquivo não fica idêntico, byte a byte, ao publicado, porque a compilação grava datas e versões das ferramentas.
+
+| Pasta | O que é |
+|---|---|
+| `engine` | o motor: vídeo, som, controle e menu |
+| `base/infamous1`, `patches`, `port_src`, `cheats` | a parte específica do inFAMOUS 1 |
+| `tools` | a conversão do jogo |
+| `tools/inf1_beta` | o launcher e o instalador |
+| `perfil` | perfis de otimização do compilador |
+
+O código do jogo não está aqui: ele é convertido no seu PC, a partir da sua cópia.
+
 ## Créditos
 - Base: [port de inFAMOUS 2 para PC](https://github.com/SamiEnazi/infamous2-port), de Sami Enazi e colaboradores (MIT)
-- Motor: ps3recomp, de Ned Heller / sp00nznet e colaboradores (MIT)
+- Motor: ps3recomp, de Ned Heller / sp00nznet e colaboradores (MIT), com partes do fork de Drakfix (MIT)
 - Adaptação para o inFAMOUS 1: Matheus Walysson
 - NVIDIA DLSS e AMD FidelityFX, cada um com a sua licença, incluída no pacote
 
-O código do motor usado vem dentro da instalação, em `app/engine`.
 
 Projeto de fã, sem ligação com a Sony ou a Sucker Punch. O nome e o logotipo inFAMOUS são dos seus donos.
 
@@ -69,4 +87,5 @@ Native PC port of inFAMOUS 1 (PS3), no emulator. **The game is not included**: y
 Download the Setup from [Releases](../../releases), choose your game folder or decrypted ISO, and it converts the game on your PC (about 21 minutes on a Ryzen 5 2600). The PS3 firmware is downloaded from Sony.
 Needs 64-bit Windows 10/11, an AVX2 processor, a Vulkan 1.3 graphics card, 8 GB of RAM and 10 GB free. In game, press F2 or hold L3 + R3 for the menu.
 Known issues: fps drops in crowds, possible audio glitches when the CPU is maxed out, character artifacts with DLSS/FSR below 100%. Tested on one PC only; ISO install is untested.
+**Build it yourself:** install Python 3.10+, Visual Studio 2022 Build Tools (C++), CMake, Ninja and LLVM 23, then run `python compilar.py`. The Setup is written to `saida`.
 Based on the [inFAMOUS 2 PC port](https://github.com/SamiEnazi/infamous2-port) by Sami Enazi and ps3recomp by Ned Heller (MIT). Not affiliated with Sony or Sucker Punch.

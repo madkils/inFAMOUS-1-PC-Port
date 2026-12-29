@@ -1,0 +1,34 @@
+inFamous 1 - port para PC, versão beta                                   (English below)
+
+COMO INSTALAR
+1. Abra "inFamous 1 Beta Setup.exe".
+2. Escolha a sua cópia do jogo de PS3: a pasta com PS3_GAME, o EBOOT.BIN ou uma ISO descriptografada.
+   Versão suportada: inFamous europeu (testado com BCES00609), com o EBOOT.BIN original do disco.
+3. O firmware do PS3 é baixado do site da Sony. Se você já tem o PS3UPDAT.PUP, pode escolher o arquivo.
+4. Clique em Instalar. O jogo é convertido no seu próprio PC; demora e deixa o computador ocupado.
+Não precisa de emulador, Python nem Visual Studio. Fora o logotipo do ícone, o programa não traz nada do jogo.
+
+PRECISA DE
+Windows 10 ou 11 de 64 bits, processador com AVX2, placa de vídeo com Vulkan 1.3 atualizada, 8 GB de RAM ou mais,
+10 GB livres (mais 7 GB se copiar os arquivos do jogo para a instalação).
+
+JOGAR
+O atalho abre o launcher ou o jogo direto: você escolhe no launcher. Com "jogo direto", segure Shift ao abrir para ver o launcher.
+No jogo, F2 (ou segurar L3+R3, ou SELECT+START, no controle) abre o menu de imagem, desempenho e controles. Os saves ficam na pasta user.
+O Windows pode avisar que o programa é de um autor desconhecido, porque ele não tem assinatura digital.
+
+DESINSTALAR
+Copie a pasta user se quiser guardar os saves, depois apague a pasta da instalação e o atalho.
+
+------------------------------------------------------------------------------------------------------------
+HOW TO INSTALL
+1. Open "inFamous 1 Beta Setup.exe".
+2. Choose your own copy of the PS3 game: the folder with PS3_GAME, the EBOOT.BIN, or a decrypted ISO.
+   Supported version: European inFamous (tested with BCES00609), with the disc's original EBOOT.BIN.
+3. The PS3 firmware is downloaded from Sony. If you already have PS3UPDAT.PUP, you can choose it instead.
+4. Click Install. The game is converted on your own PC; it takes a while and keeps the computer busy.
+No emulator, Python or Visual Studio needed. Apart from the logo in its icon, this program contains nothing from the game.
+Needs: 64-bit Windows 10/11, a processor with AVX2, an up-to-date Vulkan 1.3 graphics card, 8 GB of RAM, 10 GB free (7 GB more to copy the game).
+In game, F2 (or holding L3+R3, or SELECT+START, on the controller) opens the menu. Saves are in the "user" folder.
+
+Not affiliated with Sony or Sucker Punch; the inFAMOUS name and logo belong to their owners. Based on ps3recomp and the inFAMOUS 2 port by SamiEnazi and contributors (MIT).

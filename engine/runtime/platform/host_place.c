@@ -1,0 +1,700 @@
+/*
+ * Host thread placement on hybrid CPUs -- see host_place.h.
+ */
+#include "host_place.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { PL_OFF = 0, PL_P, PL_PE, PL_DED, PL_DEDX, PL_OWN };
+enum { PL_MAXCPU = 256 };
+
+static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+static int   s_mode = PL_OFF;
+/* CPU set ids per role; n == 0 = leave the thread to the OS */
+/* [5] = (mainperf) "rsx2": the second RSX-role thread, the split's draw-engine exec thread (rsx_split.c),
+ * which own/ded used to put on the walker's core -- two threads that spin-wait on each other on the two
+ * hyperthreads of one core: m08 55 fps instead of 168 */
+static ULONG s_ids[6][PL_MAXCPU];
+static ULONG s_n[6];
+static volatile LONG s_rsx_placed;   /* RSX-role threads placed so far */
+static __declspec(thread) int t_placed;
+
+static const char* role_name(int r)
+{
+    static const char* const n[] = { "main", "rsx", "spu", "ppu", "other", "rsx2" };
+    return (r >= 0 && r < 6) ? n[r] : "?";
+}
+
+static void add(int role, ULONG id) { if (s_n[role] < PL_MAXCPU) s_ids[role][s_n[role]++] = id; }
+
+static void fmt_ids(char* out, size_t cap, int role)
+{
+    size_t o = 0; out[0] = 0;
+    for (ULONG i = 0; i < s_n[role] && o + 8 < cap; i++)
+        o += (size_t)snprintf(out + o, cap - o, "%s%lu", i ? "," : "", (unsigned long)s_ids[role][i]);
+}
+
+/* ---- core budget (perf60) -------------------------------------------------
+ * How many CPUs this process may really use: the process affinity mask (set by
+ * the user, a launcher, or PS3_HOST_AFFINITY=<hex mask> for tests that emulate
+ * a smaller CPU on a big one), counted as logical CPUs and as physical cores.
+ * GetSystemInfo's dwNumberOfProcessors ignores the mask, so every "how many
+ * workers / may I spin" decision asks here instead. */
+static INIT_ONCE s_bud_once = INIT_ONCE_STATIC_INIT;
+static int s_bud_logical = 1, s_bud_physical = 1, s_bud_scarce = 0;
+
+static BOOL CALLBACK budget_init(PINIT_ONCE once, PVOID p, PVOID* ctx)
+{
+    (void)once; (void)p; (void)ctx;
+    const char* af = getenv("PS3_HOST_AFFINITY");
+    if (af && *af && strcmp(af, "0")) {
+        const DWORD_PTR want = (DWORD_PTR)_strtoui64(af, NULL, 16);
+        if (want && SetProcessAffinityMask(GetCurrentProcess(), want))
+            fprintf(stderr, "[place] PS3_HOST_AFFINITY: process affinity mask 0x%llx\n", (unsigned long long)want);
+        else
+            fprintf(stderr, "[place] PS3_HOST_AFFINITY=%s FAILED (%lu)\n", af, GetLastError());
+    }
+    DWORD_PTR pm = 0, sm = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) || !pm) pm = ~(DWORD_PTR)0;
+    int logical = 0, physical = 0;
+    ULONG len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
+    unsigned char* buf = (unsigned char*)malloc(len ? len : 1);
+    if (buf && len && GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        unsigned char seen[256]; memset(seen, 0, sizeof seen);
+        for (ULONG off = 0; off < len;) {
+            PSYSTEM_CPU_SET_INFORMATION s = (PSYSTEM_CPU_SET_INFORMATION)(buf + off);
+            if (s->Type == CpuSetInformation && s->CpuSet.Group == 0 && s->CpuSet.LogicalProcessorIndex < 64 &&
+                ((pm >> s->CpuSet.LogicalProcessorIndex) & 1)) {
+                logical++;
+                if (!seen[s->CpuSet.CoreIndex]) { seen[s->CpuSet.CoreIndex] = 1; physical++; }
+            }
+            off += s->Size ? s->Size : len;
+        }
+    }
+    free(buf);
+    if (logical <= 0) { SYSTEM_INFO si; GetSystemInfo(&si); logical = (int)si.dwNumberOfProcessors; physical = logical > 1 ? logical / 2 : 1; }
+    s_bud_logical = logical; s_bud_physical = physical > 0 ? physical : 1;
+    /* "scarce": fewer real cores than the game's ~7 busy threads (main, RSX, 5 SPURS
+     * workers) plus the helpers. PS3_CORE_SCARCE=0/1 forces it; PS3_CORE_SCARCE_BELOW=<n>
+     * moves the line (default 8 physical cores). */
+    int below = 8;
+    { const char* e = getenv("PS3_CORE_SCARCE_BELOW"); if (e && atoi(e) > 0) below = atoi(e); }
+    s_bud_scarce = s_bud_physical < below;
+    { const char* e = getenv("PS3_CORE_SCARCE"); if (e && *e) s_bud_scarce = atoi(e) != 0; }
+    fprintf(stderr, "[place] core budget: %d logical / %d physical CPUs for this process -> %s\n",
+            s_bud_logical, s_bud_physical, s_bud_scarce ? "scarce (waits block)" : "plenty");
+    return TRUE;
+}
+
+int ps3_host_cpus(void)       { InitOnceExecuteOnce(&s_bud_once, budget_init, NULL, NULL); return s_bud_logical; }
+int ps3_host_cores(void)      { InitOnceExecuteOnce(&s_bud_once, budget_init, NULL, NULL); return s_bud_physical; }
+int ps3_host_core_scarce(void) { InitOnceExecuteOnce(&s_bud_once, budget_init, NULL, NULL); return s_bud_scarce; }
+
+static BOOL CALLBACK place_init(PINIT_ONCE once, PVOID p, PVOID* ctx)
+{
+    (void)once; (void)p; (void)ctx;
+    (void)ps3_host_cpus();   /* PS3_HOST_AFFINITY before any placement */
+    const char* hq = getenv("PS3_HIGHQOS");
+    if (hq && atoi(hq) > 0) {
+        PROCESS_POWER_THROTTLING_STATE st;
+        memset(&st, 0, sizeof st);
+        st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        st.StateMask = 0;   /* controlled, not throttled = high QoS */
+        BOOL ok = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st);
+        fprintf(stderr, "[place] PS3_HIGHQOS: process power throttling off %s\n", ok ? "ok" : "FAILED");
+    }
+
+    const char* e = getenv("PS3_CPU_PLACE");
+    if (!e || !*e || !strcmp(e, "0")) return TRUE;
+    if (!strcmp(e, "p")) s_mode = PL_P;
+    else if (!strcmp(e, "pe")) s_mode = PL_PE;
+    else if (!strcmp(e, "ded")) s_mode = PL_DED;
+    else if (!strcmp(e, "dedx")) s_mode = PL_DEDX;
+    else if (!strcmp(e, "own")) s_mode = PL_OWN;
+    else { fprintf(stderr, "[place] PS3_CPU_PLACE=%s: unknown mode (p|pe|ded|dedx|own)\n", e); return TRUE; }
+
+    ULONG len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
+    unsigned char* buf = (unsigned char*)malloc(len ? len : 1);
+    if (!buf || !GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        fprintf(stderr, "[place] GetSystemCpuSetInformation failed (%lu): placement off\n", GetLastError());
+        free(buf); s_mode = PL_OFF; return TRUE;
+    }
+    struct { ULONG id; BYTE core, eff; } cpu[PL_MAXCPU];
+    int n = 0;
+    BYTE emax = 0, emin = 255;
+    for (ULONG off = 0; off < len && n < PL_MAXCPU;) {
+        PSYSTEM_CPU_SET_INFORMATION s = (PSYSTEM_CPU_SET_INFORMATION)(buf + off);
+        if (s->Type == CpuSetInformation && s->CpuSet.Group == 0) {
+            cpu[n].id = s->CpuSet.Id; cpu[n].core = s->CpuSet.CoreIndex; cpu[n].eff = s->CpuSet.EfficiencyClass;
+            if (cpu[n].eff > emax) emax = cpu[n].eff;
+            if (cpu[n].eff < emin) emin = cpu[n].eff;
+            n++;
+        }
+        off += s->Size ? s->Size : len;
+    }
+    free(buf);
+    const int hybrid = emax != emin;
+    if (!hybrid && (s_mode == PL_P || s_mode == PL_PE)) {
+        fprintf(stderr, "[place] PS3_CPU_PLACE=%s: one efficiency class only, nothing to do\n", e);
+        s_mode = PL_OFF; return TRUE;
+    }
+    /* the two highest-numbered performance cores for main and RSX (core 0
+     * takes most of the device interrupts and DPCs) */
+    int pcores[64], npc = 0;
+    for (int i = 0; i < n; i++) {
+        if (cpu[i].eff != emax) continue;
+        int seen = 0;
+        for (int k = 0; k < npc; k++) seen |= pcores[k] == cpu[i].core;
+        if (!seen && npc < 64) pcores[npc++] = cpu[i].core;
+    }
+    const int core_main = npc >= 3 ? pcores[npc - 1] : -1;
+    const int core_rsx  = npc >= 3 ? pcores[npc - 2] : -1;
+    const int core_rsx2 = npc >= 4 ? pcores[npc - 3] : core_rsx;   /* (mainperf) the exec thread's own, else the walker's */
+    for (int i = 0; i < n; i++) {
+        const int isp = cpu[i].eff == emax;
+        const ULONG id = cpu[i].id;
+        switch (s_mode) {
+        case PL_P:
+            if (isp) { add(PS3_PLACE_MAIN, id); add(PS3_PLACE_RSX, id); add(5, id); add(PS3_PLACE_SPU, id); }
+            break;
+        case PL_PE:
+            if (isp) { add(PS3_PLACE_MAIN, id); add(PS3_PLACE_RSX, id); add(5, id); add(PS3_PLACE_SPU, id); }
+            else     { add(PS3_PLACE_PPU, id); add(PS3_PLACE_OTHER, id); }
+            break;
+        case PL_OWN:   /* main and RSX own a P-core each; nothing else is confined */
+            if (core_main < 0) break;
+            if (isp && cpu[i].core == core_main) add(PS3_PLACE_MAIN, id);
+            else if (isp && cpu[i].core == core_rsx) { add(PS3_PLACE_RSX, id); if (core_rsx2 == core_rsx) add(5, id); }
+            else if (isp && cpu[i].core == core_rsx2) add(5, id);
+            else { add(PS3_PLACE_SPU, id); add(PS3_PLACE_PPU, id); add(PS3_PLACE_OTHER, id); }
+            break;
+        case PL_DED: case PL_DEDX:
+            if (core_main < 0) break;
+            if (isp && cpu[i].core == core_main) add(PS3_PLACE_MAIN, id);
+            else if (isp && cpu[i].core == core_rsx) { add(PS3_PLACE_RSX, id); if (core_rsx2 == core_rsx) add(5, id); }
+            else if (isp && cpu[i].core == core_rsx2) add(5, id);
+            else if (isp) {   /* uniform CPU: the rest share the other cores */
+                add(PS3_PLACE_SPU, id);
+                if (!hybrid) { add(PS3_PLACE_PPU, id); add(PS3_PLACE_OTHER, id); }
+            } else {
+                if (s_mode == PL_DEDX) add(PS3_PLACE_SPU, id);
+                add(PS3_PLACE_PPU, id); add(PS3_PLACE_OTHER, id);
+            }
+            break;
+        }
+    }
+    if ((s_mode == PL_DED || s_mode == PL_DEDX || s_mode == PL_OWN) && core_main < 0) {
+        fprintf(stderr, "[place] PS3_CPU_PLACE=%s: fewer than 3 performance cores, placement off\n", e);
+        s_mode = PL_OFF; return TRUE;
+    }
+
+    /* Threads nobody places (driver, audio, Win32 pool) follow the process
+     * default, which is the "other" set. */
+    if (s_n[PS3_PLACE_OTHER]) {
+        BOOL ok = SetProcessDefaultCpuSets(GetCurrentProcess(), s_ids[PS3_PLACE_OTHER], s_n[PS3_PLACE_OTHER]);
+        if (!ok) fprintf(stderr, "[place] SetProcessDefaultCpuSets failed (%lu)\n", GetLastError());
+    }
+    char a[512];
+    for (int r = 0; r < 6; r++) {
+        fmt_ids(a, sizeof a, r);
+        fprintf(stderr, "[place] PS3_CPU_PLACE=%s %-5s -> %s\n", e, role_name(r), s_n[r] ? a : "(OS)");
+    }
+    return TRUE;
+}
+
+/* Per-thread knobs for the frame-critical roles, independent of PS3_CPU_PLACE:
+ * PS3_HIGHQOS=1 also turns the thread's own power throttling off
+ * (ThreadPowerThrottling, EcoQoS), PS3_PLACE_PRIO=1 raises main and RSX to
+ * THREAD_PRIORITY_ABOVE_NORMAL (=2: HIGHEST) so a poller or a driver thread
+ * cannot preempt them on their core. */
+static void place_thread_knobs(int role)
+{
+    static int qos = -1, prio = -1;
+    if (qos < 0) { const char* e = getenv("PS3_HIGHQOS"); qos = e ? atoi(e) : 0; }
+    if (prio < 0) { const char* e = getenv("PS3_PLACE_PRIO"); prio = e ? atoi(e) : 0; }
+    const int hot = role == PS3_PLACE_MAIN || role == PS3_PLACE_RSX || role == PS3_PLACE_SPU;
+    if (qos > 0 && hot) {
+        THREAD_POWER_THROTTLING_STATE st;
+        memset(&st, 0, sizeof st);
+        st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        st.StateMask = 0;
+        if (!SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st))
+            fprintf(stderr, "[place] ThreadPowerThrottling(%s) failed (%lu)\n", role_name(role), GetLastError());
+    }
+    if (prio > 0 && (role == PS3_PLACE_MAIN || role == PS3_PLACE_RSX)) {
+        const int p = prio >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+        if (!SetThreadPriority(GetCurrentThread(), p))
+            fprintf(stderr, "[place] SetThreadPriority(%s) failed (%lu)\n", role_name(role), GetLastError());
+        else
+            fprintf(stderr, "[place] thread %lu (%s) priority %d\n", GetCurrentThreadId(), role_name(role), p);
+    }
+}
+
+/* (mainperf) a name per role for the HUD's "top" thread and profilers, on the first placement
+ * only and never over a name the thread already has (rsx_exec is named by its creator). */
+void ps3_host_name_self(const char* nm)
+{
+    typedef HRESULT (WINAPI *sd_fn)(HANDLE, PCWSTR);
+    typedef HRESULT (WINAPI *gd_fn)(HANDLE, PWSTR*);
+    static sd_fn sd; static gd_fn gd; static int looked;
+    if (!looked) {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        sd = (sd_fn)(void*)GetProcAddress(k, "SetThreadDescription");
+        gd = (gd_fn)(void*)GetProcAddress(k, "GetThreadDescription");
+        looked = 1;
+    }
+    if (!sd || !nm) return;
+    if (gd) {
+        PWSTR cur = NULL;
+        const int have = SUCCEEDED(gd(GetCurrentThread(), &cur)) && cur && cur[0];
+        if (cur) LocalFree(cur);
+        if (have) return;
+    }
+    WCHAR w[64]; int i = 0;
+    for (; nm[i] && i < 63; i++) w[i] = (WCHAR)(unsigned char)nm[i];
+    w[i] = 0;
+    sd(GetCurrentThread(), w);
+}
+
+/* PS3_SOUND_CORE (inF1 port, 2026-12-24): the highest-numbered physical core for the title's sound SPU thread.
+ * That one SPU runs the whole mixer and saturates when a busy thread shares its core (dropouts); alone it has
+ * room. 1 = every other thread stays off that core, 2 = only the other SPU threads and the job pool stay off, 3 = those and main and RSX,
+ * 4 / 5 = 1, and the core's second CPU (idle otherwise) is main's / the RSX thread's alone,
+ * 0 (default) = off. Needs 6 physical cores; ignored while PS3_CPU_PLACE places threads. */
+static INIT_ONCE s_snd_once = INIT_ONCE_STATIC_INIT;
+static int   s_snd_mode;
+static ULONG s_snd_core[PL_MAXCPU], s_snd_rest[PL_MAXCPU], s_snd_nc, s_snd_nr;
+static DWORD_PTR s_snd_core_mask, s_snd_rest_mask;   /* hard masks: CPU sets alone are a preference, and runs still had dropouts */
+
+/* PS3_MAIN_CORE (inF1 port, 2026-12-27; with PS3_SOUND_CORE=1): 1 = the highest physical core of the rest is the main
+ * thread's alone, both CPUs of it (no job worker on the other hyperthread); 2 = the RSX thread also has the next one;
+ * 3 = main and the RSX thread share that one core, a CPU each. 0 = off. */
+static int s_hot_mode; static DWORD_PTR s_hot_main, s_hot_rsx; static volatile DWORD s_hot_tid[2];
+static DWORD_PTR top_pair(DWORD_PTR* m) { DWORD_PTR r = 0; for (int i = 62; i >= 0; i -= 2) if (((*m >> i) & 3) == 3) { r = (DWORD_PTR)3 << i; break; } *m &= ~r; return r; }
+
+static BOOL CALLBACK sound_init(PINIT_ONCE once, PVOID p, PVOID* ctx)
+{
+    (void)once; (void)p; (void)ctx;
+    const char* e = getenv("PS3_SOUND_CORE");
+    const int mode = e ? atoi(e) : 0;
+    if (mode < 1 || mode > 5 || s_mode != PL_OFF) return TRUE;
+    if (ps3_host_cores() < 6) { fprintf(stderr, "[place] PS3_SOUND_CORE: fewer than 6 physical cores, off\n"); return TRUE; }
+    DWORD_PTR pm = 0, sm = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) return TRUE;
+    ULONG len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
+    unsigned char* buf = (unsigned char*)malloc(len ? len : 1);
+    if (!buf || !GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        free(buf); return TRUE;
+    }
+    int best = -1, beff = -1;
+    for (int pass = 0; pass < 2; pass++)
+        for (ULONG off = 0; off < len;) {
+            PSYSTEM_CPU_SET_INFORMATION s = (PSYSTEM_CPU_SET_INFORMATION)(buf + off);
+            off += s->Size ? s->Size : len;
+            if (s->Type != CpuSetInformation || s->CpuSet.Group != 0 || s->CpuSet.LogicalProcessorIndex >= 64) continue;
+            if (!((pm >> s->CpuSet.LogicalProcessorIndex) & 1)) continue;
+            const int core = s->CpuSet.CoreIndex, eff = s->CpuSet.EfficiencyClass;
+            if (!pass) { if (eff > beff || (eff == beff && core > best)) { beff = eff; best = core; } }
+            else if (core == best) { if (s_snd_nc < PL_MAXCPU) s_snd_core[s_snd_nc++] = s->CpuSet.Id; s_snd_core_mask |= (DWORD_PTR)1 << s->CpuSet.LogicalProcessorIndex; }
+            else { if (s_snd_nr < PL_MAXCPU) s_snd_rest[s_snd_nr++] = s->CpuSet.Id; s_snd_rest_mask |= (DWORD_PTR)1 << s->CpuSet.LogicalProcessorIndex; }
+        }
+    free(buf);
+    if (!s_snd_nc || !s_snd_nr) return TRUE;
+    if ((mode == 1 || mode >= 4) && !SetProcessDefaultCpuSets(GetCurrentProcess(), s_snd_rest, s_snd_nr)) {
+        fprintf(stderr, "[place] PS3_SOUND_CORE: SetProcessDefaultCpuSets failed (%lu)\n", GetLastError());
+        return TRUE;
+    }
+    { const char* m = getenv("PS3_MAIN_CORE"); s_hot_mode = m && mode == 1 ? atoi(m) : 0; }
+    if (s_hot_mode > 0 && s_hot_mode <= 3) {
+        DWORD_PTR rest = s_snd_rest_mask;
+        s_hot_main = top_pair(&rest);
+        if (s_hot_mode == 2) s_hot_rsx = top_pair(&rest);
+        if (s_hot_mode == 3) { s_hot_rsx = s_hot_main & (0 - s_hot_main); s_hot_main &= ~s_hot_rsx; }
+        if (s_hot_main && rest) {
+            s_snd_rest_mask = rest;
+            s_snd_nr = 0;      /* the hard masks do it; a CPU set naming a core outside them would only disagree */
+            SetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0);
+            fprintf(stderr, "[place] PS3_MAIN_CORE=%d: main 0x%llx, RSX 0x%llx, the rest 0x%llx\n", s_hot_mode,
+                    (unsigned long long)s_hot_main, (unsigned long long)s_hot_rsx, (unsigned long long)rest);
+        } else s_hot_mode = 0;
+    } else s_hot_mode = 0;
+    s_snd_mode = mode;
+    fprintf(stderr, "[place] PS3_SOUND_CORE=%d: core %d (%lu CPUs) for the sound SPU\n", mode, best, (unsigned long)s_snd_nc);
+    return TRUE;
+}
+
+/* Threads nobody places (the video driver's, SDL's, WASAPI's) only have the process default CPU set, a preference:
+ * mode 1 also gives them the hard mask, looking for new ones every 2 s in the first minute, then every 10 s. */
+static volatile DWORD s_snd_tid, s_snd_guest;   /* s_snd_guest: the thread on the sound core's second CPU (modes 4, 5) */
+static DWORD WINAPI sound_sweep(LPVOID arg)
+{
+    (void)arg;
+    const DWORD pid = GetCurrentProcessId();
+    SetThreadAffinityMask(GetCurrentThread(), s_snd_rest_mask);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (int n = 0;; n++) {
+        int moved = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te; te.dwSize = sizeof te;
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == s_snd_tid || te.th32ThreadID == s_snd_guest ||
+                    te.th32ThreadID == s_hot_tid[0] || te.th32ThreadID == s_hot_tid[1]) continue;
+                HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                if (!h) continue;
+                const DWORD_PTR old = SetThreadAffinityMask(h, s_snd_rest_mask);
+                if (old && old != s_snd_rest_mask) moved++;
+                CloseHandle(h);
+            }
+            CloseHandle(snap);
+        }
+        if (moved && n < 40) fprintf(stderr, "[place] sound core: %d more thread(s) kept off it\n", moved);
+        Sleep(n < 30 ? 2000 : 10000);
+    }
+}
+
+void ps3_host_place_sound_self(void)
+{
+    InitOnceExecuteOnce(&s_snd_once, sound_init, NULL, NULL);
+    if (!s_snd_mode) return;
+    const int one = s_snd_mode >= 4 && s_snd_nc > 1;   /* the first CPU only: the second has its own thread */
+    const BOOL ok = SetThreadSelectedCpuSets(GetCurrentThread(), s_snd_core, one ? 1 : s_snd_nc) &&
+                    SetThreadAffinityMask(GetCurrentThread(), one ? s_snd_core_mask & (0 - s_snd_core_mask) : s_snd_core_mask);
+    fprintf(stderr, "[place] sound SPU: thread %lu on its own core %s\n", GetCurrentThreadId(), ok ? "ok" : "FAILED");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   /* over other programs' threads on that core */
+    s_snd_tid = GetCurrentThreadId();
+    static volatile LONG swept;
+    if ((s_snd_mode == 1 || s_snd_mode >= 4) && !InterlockedExchange(&swept, 1)) {
+        HANDLE h = CreateThread(NULL, 0, sound_sweep, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
+}
+
+void ps3_host_place_self(int role)
+{
+    InitOnceExecuteOnce(&s_once, place_init, NULL, NULL);
+    InitOnceExecuteOnce(&s_snd_once, sound_init, NULL, NULL);
+    const DWORD_PTR hot = !s_hot_mode ? 0 : role == PS3_PLACE_MAIN ? s_hot_main : role == PS3_PLACE_RSX && !s_hot_tid[1] ? s_hot_rsx : 0;
+    if (hot) {
+        s_hot_tid[role == PS3_PLACE_RSX] = GetCurrentThreadId();
+        SetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0);
+        SetThreadAffinityMask(GetCurrentThread(), hot);
+        fprintf(stderr, "[place] %s thread %lu alone on 0x%llx\n", role_name(role), GetCurrentThreadId(), (unsigned long long)hot);
+    } else if (s_snd_mode >= 4 && s_snd_nc > 1 && role == (s_snd_mode == 4 ? PS3_PLACE_MAIN : PS3_PLACE_RSX)) {
+        s_snd_guest = GetCurrentThreadId();
+        SetThreadSelectedCpuSets(GetCurrentThread(), s_snd_core + 1, 1);
+        SetThreadAffinityMask(GetCurrentThread(), s_snd_core_mask & (s_snd_core_mask - 1));
+        fprintf(stderr, "[place] %s thread %lu on the sound core's second CPU\n", s_snd_mode == 4 ? "main" : "RSX", GetCurrentThreadId());
+    } else if (s_snd_mode == 1 || s_snd_mode >= 4 || (s_snd_mode == 2 && role == PS3_PLACE_SPU) ||
+        (s_snd_mode == 3 && (role == PS3_PLACE_SPU || role == PS3_PLACE_MAIN || role == PS3_PLACE_RSX))) {
+        SetThreadSelectedCpuSets(GetCurrentThread(), s_snd_rest, s_snd_nr);
+        SetThreadAffinityMask(GetCurrentThread(), s_snd_rest_mask);
+    }
+    if (!t_placed && (role == PS3_PLACE_MAIN || role == PS3_PLACE_RSX || role == PS3_PLACE_SPU)) {
+        static volatile LONG s_spu_n;
+        char nm[16];
+        if (role == PS3_PLACE_SPU) snprintf(nm, sizeof nm, "ps3-spu%ld", InterlockedIncrement(&s_spu_n) - 1);
+        else snprintf(nm, sizeof nm, "%s", role == PS3_PLACE_MAIN ? "ps3-main" : "ps3-rsx");
+        ps3_host_name_self(nm);
+    }
+    const int first = !t_placed;
+    t_placed = 1;
+    if (role >= 0 && role <= 4) place_thread_knobs(role);
+    if (s_mode == PL_OFF || role < 0 || role > 4) return;
+    if (role == PS3_PLACE_RSX && first && InterlockedIncrement(&s_rsx_placed) == 2) role = 5;   /* (mainperf) the exec thread */
+    if (!s_n[role]) {
+        /* a role with no set of its own: drop any earlier selection so the
+         * thread follows the process default */
+        SetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0);
+        return;
+    }
+    if (!SetThreadSelectedCpuSets(GetCurrentThread(), s_ids[role], s_n[role]))
+        fprintf(stderr, "[place] SetThreadSelectedCpuSets(%s) failed (%lu)\n", role_name(role), GetLastError());
+    else
+        fprintf(stderr, "[place] thread %lu -> %s\n", GetCurrentThreadId(), role_name(role));
+}
+
+void ps3_host_place_self_once(int role)
+{
+    if (!t_placed) ps3_host_place_self(role);
+}
+int ps3_host_place_rsx_sibling(void) { return 0; }   /* (deck) Linux rsxcore only */
+int ps3_host_place_main_live(int mode) { (void)mode; return 0; }
+
+#else  /* !_WIN32 */
+void ps3_host_place_sound_self(void) {}   /* PS3_SOUND_CORE: Windows only */
+#include <stdlib.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+static int bud_logical(void)
+{
+    /* the process's CPU budget as it started: cached, so a thread that PS3_CPU_PLACE confined to fewer
+     * CPUs (the RSX thread: one) still sizes its decisions for the whole budget */
+    static int s_n;
+    int c = __atomic_load_n(&s_n, __ATOMIC_RELAXED);
+    if (c > 0) return c;
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) { const int n = CPU_COUNT(&set); if (n > 0) c = n; }
+#endif
+    if (c <= 0) { const long n = sysconf(_SC_NPROCESSORS_ONLN); c = n > 0 ? (int)n : 1; }
+    __atomic_store_n(&s_n, c, __ATOMIC_RELAXED);
+    return c;
+}
+int ps3_host_cpus(void)  { return bud_logical(); }
+int ps3_host_cores(void) { const int n = bud_logical(); return n > 1 ? n / 2 : 1; }   /* SMT assumed */
+int ps3_host_core_scarce(void)
+{
+    const char* e = getenv("PS3_CORE_SCARCE");
+    if (e && *e) return atoi(e) != 0;
+    int below = 8;
+    e = getenv("PS3_CORE_SCARCE_BELOW"); if (e && atoi(e) > 0) below = atoi(e);
+    return ps3_host_cores() < below;
+}
+#ifdef __linux__
+#include <dirent.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+/* PS3_CPU_PLACE=rsxcore (Linux): the RSX thread runs alone on the first hardware thread of the last core
+ * (its sibling stays idle); every other thread of the process runs on the other cores. Measured on the
+ * Steam Deck (4 cores / 8 threads, 7 busy game threads; 2026-11-16, city street, external taskset): 30.5 ->
+ * 33.0 fps, 34.6 with the job 210 native. A helper thread re-applies the split once a second, because the
+ * threads created later (driver, Vulkan workers) inherit their creator's CPU set. Other values: off. */
+static pthread_once_t s_pl_once = PTHREAD_ONCE_INIT;
+static int s_pl_mode;                       /* 1 = rsxcore */
+static cpu_set_t s_rsx_set, s_rsx2_set, s_core_set;
+static pid_t s_rsx_tid, s_rsx2_tid;     /* the RSX thread; with PS3RECOMP_RSX_SPLIT, its exec thread (the core's other CPU) */
+/* (main1, ft1) PS3_CPU_PLACE_MAIN=core|cpu (with rsxcore; default off; bench only): the guest's main PPU thread pinned
+ * to the first CPU of the next core down: `core` keeps that core's other CPU free of everything else (the main thread
+ * runs without an SMT neighbour; the rest get the remaining cores), `cpu` gives that other CPU to the rest (only the
+ * main thread's own CPU is taken out). Measured on the street (mt2, 2026-11-19): -1 to -2 % (`cpu`), -3.6 % (`core`).
+ * The sets of all three modes are made at start, so PS3_LIVEAB can switch the mode while the game runs
+ * (ps3_host_place_main_live). Off: s_rest_m[0] is the rest set as before, nothing else changes. */
+static volatile int s_main_mode;            /* 0 off, 1 core, 2 cpu: the one in force */
+static int s_main_ok[3];                    /* that mode's sets exist */
+static cpu_set_t s_rest_m[3], s_main_set, s_main_core_m[3];
+static pid_t s_main_tid;                    /* the thread placed as PS3_PLACE_MAIN (the process thread) */
+static const cpu_set_t* pl_rest(void) { return &s_rest_m[__atomic_load_n(&s_main_mode, __ATOMIC_ACQUIRE)]; }
+static _Thread_local int t_placed;
+
+static int pl_siblings(int cpu, cpu_set_t* out)
+{
+    char path[96], buf[128];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    const int ok = fgets(buf, sizeof buf, f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    CPU_ZERO(out);
+    for (char* p = buf; *p && *p != '\n';) {           /* "6-7" or "6,7" or "6" */
+        char* q; const long a = strtol(p, &q, 10); if (q == p) break;
+        long b = a; p = q;
+        if (*p == '-') { b = strtol(p + 1, &q, 10); p = q; }
+        for (long c = a; c <= b && c < CPU_SETSIZE; c++) CPU_SET((int)c, out);
+        if (*p == ',') p++;
+    }
+    return CPU_COUNT(out) > 0;
+}
+
+static void pl_init(void)
+{
+    (void)bud_logical();                            /* cache the whole budget before anything is confined */
+    const char* e = getenv("PS3_CPU_PLACE");
+    /* (deck) rsxcpu: the RSX thread alone on its CPU, but the core's other hardware thread is shared by the
+     * rest (rsxcore leaves it idle) -- for scenes bound by the SPU / main threads, not the RSX thread */
+    const int cpu_only = e && strcmp(e, "rsxcpu") == 0;
+    if (!e || (strcmp(e, "rsxcore") != 0 && !cpu_only)) return;
+    cpu_set_t all;
+    if (sched_getaffinity(0, sizeof all, &all) != 0) return;
+    int last = -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &all)) last = c;
+    if (last < 0) return;
+    if (!pl_siblings(last, &s_core_set)) { CPU_ZERO(&s_core_set); CPU_SET(last, &s_core_set); }
+    int first = -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &s_core_set) && CPU_ISSET(c, &all)) { first = c; break; }
+    if (first < 0) return;
+    CPU_ZERO(&s_rsx_set); CPU_SET(first, &s_rsx_set);
+    s_rsx2_set = s_core_set; CPU_CLR(first, &s_rsx2_set);
+    if (!CPU_COUNT(&s_rsx2_set)) s_rsx2_set = s_rsx_set;          /* no SMT sibling: both share the one CPU */
+    s_rest_m[0] = all;
+    for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &s_core_set)) CPU_CLR(c, &s_rest_m[0]);
+    if (cpu_only) {           /* only the RSX thread's own CPU is taken out; the sweeper keeps others off it */
+        s_rest_m[0] = all; CPU_CLR(first, &s_rest_m[0]);
+        s_core_set = s_rsx_set;
+    }
+    if (CPU_COUNT(&s_rest_m[0]) < 4) {
+        fprintf(stderr, "[place] PS3_CPU_PLACE=rsxcore: only %d CPUs would be left for the rest, off\n", CPU_COUNT(&s_rest_m[0]));
+        return;
+    }
+    s_main_ok[0] = 1;
+    {   /* (main1, ft1) PS3_CPU_PLACE_MAIN: the sets of modes 1 (core) and 2 (cpu) */
+        int mlast = -1;
+        for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &s_rest_m[0])) mlast = c;
+        cpu_set_t mcore;
+        if (mlast >= 0 && pl_siblings(mlast, &mcore)) {
+            int mfirst = -1;
+            for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &mcore) && CPU_ISSET(c, &s_rest_m[0])) { mfirst = c; break; }
+            for (int m = 1; m <= 2 && mfirst >= 0; m++) {
+                cpu_set_t rest2 = s_rest_m[0];
+                if (m == 1) { for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &mcore)) CPU_CLR(c, &rest2); }
+                else CPU_CLR(mfirst, &rest2);
+                if (CPU_COUNT(&rest2) < 3) continue;
+                s_rest_m[m] = rest2;
+                if (m == 1) s_main_core_m[1] = mcore; else { CPU_ZERO(&s_main_core_m[2]); CPU_SET(mfirst, &s_main_core_m[2]); }
+                s_main_ok[m] = 1;
+            }
+            CPU_ZERO(&s_main_set); if (mfirst >= 0) CPU_SET(mfirst, &s_main_set);
+        }
+        const char* me = getenv("PS3_CPU_PLACE_MAIN");
+        const int mm = me && !strcmp(me, "core") ? 1 : me && !strcmp(me, "cpu") ? 2 : 0;
+        if (mm && s_main_ok[mm]) {
+            int mc = -1;
+            for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &s_main_set)) { mc = c; break; }
+            fprintf(stderr, "[place] PS3_CPU_PLACE_MAIN=%s: the main thread alone on CPU %d (%s), the rest on %d CPUs\n",
+                    me, mc, mm == 1 ? "its core's other CPU idle" : "its core's other CPU shared", CPU_COUNT(&s_rest_m[mm]));
+            __atomic_store_n(&s_main_mode, mm, __ATOMIC_RELEASE);
+        }
+    }
+    s_pl_mode = 1;
+    fprintf(stderr, "[place] PS3_CPU_PLACE=%s: the RSX thread alone on CPU %d (kept clear: CPUs", cpu_only ? "rsxcpu" : "rsxcore", first);
+    for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &s_core_set)) fprintf(stderr, " %d", c);
+    fprintf(stderr, "), every other thread on the other %d CPUs\n", CPU_COUNT(pl_rest()));
+}
+
+static void* pl_sweeper(void* arg)
+{
+    (void)arg;
+    sched_setaffinity(0, sizeof(cpu_set_t), pl_rest());
+    for (;;) {
+        sleep(1);
+        DIR* d = opendir("/proc/self/task");
+        if (!d) continue;
+        const pid_t rsx = __atomic_load_n(&s_rsx_tid, __ATOMIC_ACQUIRE), rsx2 = __atomic_load_n(&s_rsx2_tid, __ATOMIC_ACQUIRE);
+        struct dirent* de;
+        while ((de = readdir(d)) != NULL) {
+            const pid_t tid = (pid_t)atoi(de->d_name);
+            if (tid <= 0 || tid == rsx || tid == rsx2) continue;
+            const int mm = __atomic_load_n(&s_main_mode, __ATOMIC_ACQUIRE);   /* (main1, ft1) PS3_CPU_PLACE_MAIN */
+            if (mm && tid == __atomic_load_n(&s_main_tid, __ATOMIC_ACQUIRE)) continue;
+            cpu_set_t cur, x, y;
+            if (sched_getaffinity(tid, sizeof cur, &cur) != 0) continue;
+            CPU_AND(&x, &cur, &s_core_set);
+            CPU_AND(&y, &cur, &s_main_core_m[mm]);
+            if (CPU_COUNT(&x) || (mm && CPU_COUNT(&y))) sched_setaffinity(tid, sizeof s_rest_m[mm], &s_rest_m[mm]);
+        }
+        closedir(d);
+    }
+    return NULL;
+}
+
+void ps3_host_place_self(int role)
+{
+    pthread_once(&s_pl_once, pl_init);
+    /* (deck) a name per role for profilers and work/bench/budget.py (the first placement only). Never the
+     * process's own thread: its name is the process name tools look the game up by (pgrep -x). */
+    if (!t_placed && (role == PS3_PLACE_MAIN || role == PS3_PLACE_RSX || role == PS3_PLACE_SPU) &&
+        (pid_t)syscall(SYS_gettid) != getpid()) {
+        static int s_spu_n;
+        char nm[16];
+        if (role == PS3_PLACE_SPU) snprintf(nm, sizeof nm, "ps3-spu%d", __atomic_fetch_add(&s_spu_n, 1, __ATOMIC_RELAXED));
+        else snprintf(nm, sizeof nm, "%s", role == PS3_PLACE_MAIN ? "ps3-main" : "ps3-rsx");
+        pthread_setname_np(pthread_self(), nm);
+    }
+    t_placed = 1;
+    if (!s_pl_mode) return;
+    if (role == PS3_PLACE_RSX) {
+        pid_t none = 0;
+        const pid_t me = (pid_t)syscall(SYS_gettid);
+        if (__atomic_compare_exchange_n(&s_rsx_tid, &none, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sched_setaffinity(0, sizeof s_rsx_set, &s_rsx_set);
+            pthread_t t;
+            if (pthread_create(&t, NULL, pl_sweeper, NULL) == 0) pthread_detach(t);
+            fprintf(stderr, "[place] RSX thread %d placed alone\n", (int)me);
+            return;
+        }
+        none = 0;
+        if (__atomic_compare_exchange_n(&s_rsx2_tid, &none, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sched_setaffinity(0, sizeof s_rsx2_set, &s_rsx2_set);
+            fprintf(stderr, "[place] second RSX-role thread %d (the split's exec thread) on the RSX core's other CPU\n", (int)me);
+            return;
+        }
+    }
+    if (role == PS3_PLACE_MAIN) {   /* (main1, ft1) PS3_CPU_PLACE_MAIN: the main thread is remembered in every mode */
+        pid_t none = 0;
+        const pid_t me = (pid_t)syscall(SYS_gettid);
+        if (__atomic_compare_exchange_n(&s_main_tid, &none, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&s_main_mode, __ATOMIC_ACQUIRE)) {
+            sched_setaffinity(0, sizeof s_main_set, &s_main_set);
+            fprintf(stderr, "[place] main thread %d placed alone\n", (int)me);
+            return;
+        }
+    }
+    sched_setaffinity(0, sizeof(cpu_set_t), pl_rest());   /* every other role, and a second RSX-role thread */
+}
+void ps3_host_place_self_once(int role) { if (!t_placed) ps3_host_place_self(role); }
+void ps3_host_name_self(const char* nm) { if (nm) pthread_setname_np(pthread_self(), nm); }
+/* (ft1) PS3_LIVEAB: PS3_CPU_PLACE_MAIN's mode while the game runs. The main thread goes to its CPU (or back to the
+ * rest's set); every other thread that has the old mode's rest set, or a CPU the new mode keeps for the main thread,
+ * gets the new rest set (threads placed elsewhere -- the RSX core -- keep theirs); the sweeper keeps it so. */
+int ps3_host_place_main_live(int mode)
+{
+    pthread_once(&s_pl_once, pl_init);
+    if (!s_pl_mode || mode < 0 || mode > 2 || !s_main_ok[mode]) return __atomic_load_n(&s_main_mode, __ATOMIC_ACQUIRE);
+    const int old = __atomic_exchange_n(&s_main_mode, mode, __ATOMIC_ACQ_REL);
+    if (old == mode) return mode;
+    const pid_t mt = __atomic_load_n(&s_main_tid, __ATOMIC_ACQUIRE);
+    const pid_t rsx = __atomic_load_n(&s_rsx_tid, __ATOMIC_ACQUIRE), rsx2 = __atomic_load_n(&s_rsx2_tid, __ATOMIC_ACQUIRE);
+    if (mt) sched_setaffinity(mt, sizeof s_main_set, mode ? &s_main_set : &s_rest_m[0]);
+    DIR* d = opendir("/proc/self/task");
+    if (d) {
+        struct dirent* de;
+        while ((de = readdir(d)) != NULL) {
+            const pid_t tid = (pid_t)atoi(de->d_name);
+            if (tid <= 0 || tid == mt || tid == rsx || tid == rsx2) continue;
+            cpu_set_t cur, y;
+            if (sched_getaffinity(tid, sizeof cur, &cur) != 0) continue;
+            CPU_AND(&y, &cur, &s_main_core_m[mode]);
+            if (CPU_EQUAL(&cur, &s_rest_m[old]) || (mode && CPU_COUNT(&y))) sched_setaffinity(tid, sizeof s_rest_m[mode], &s_rest_m[mode]);
+        }
+        closedir(d);
+    }
+    return mode;
+}
+/* (deck) the calling thread on the RSX core's other hardware thread (rsxcore mode only), kept there by the
+ * sweeper; 0 = not placed (another thread holds that slot, or rsxcore is off). */
+int ps3_host_place_rsx_sibling(void)
+{
+    pthread_once(&s_pl_once, pl_init);
+    t_placed = 1;
+    if (!s_pl_mode) return 0;
+    pid_t none = 0;
+    const pid_t me = (pid_t)syscall(SYS_gettid);
+    if (!__atomic_compare_exchange_n(&s_rsx2_tid, &none, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    sched_setaffinity(0, sizeof s_rsx2_set, &s_rsx2_set);
+    fprintf(stderr, "[place] thread %d on the RSX core's other CPU\n", (int)me);
+    return 1;
+}
+#else
+void ps3_host_place_self(int role) { (void)role; }
+void ps3_host_name_self(const char* nm) { (void)nm; }
+void ps3_host_place_self_once(int role) { (void)role; }
+int ps3_host_place_rsx_sibling(void) { return 0; }
+int ps3_host_place_main_live(int mode) { (void)mode; return 0; }
+#endif
+#endif
