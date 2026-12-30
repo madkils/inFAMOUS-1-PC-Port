@@ -76,6 +76,8 @@ endif()
 # to a stub wherever the shader tools are absent, so it is part of the
 # library everywhere. See the "Guest shaders on Metal" section below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp")
+# (pc/arcs) the lightning arcs' records and their CPU evaluator (PS3_PC_ARCS)
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/pc_arcs.cpp")
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
 file(GLOB AT3_SOURCES "third_party/at3_standalone/*.cpp")
@@ -158,26 +160,28 @@ if(WIN32)
     target_compile_options(ps3recomp_runtime PUBLIC
         "$<$<COMPILE_LANGUAGE:C,CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/win32_posix_min.h>")
 else()
-    # cellPad and cellAudio select their SDL2 backends unconditionally off
-    # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
+    # cellPad and cellAudio select their SDL3 backends unconditionally off
+    # Windows (see PAD_BACKEND_SDL / AUDIO_BACKEND_SDL), so SDL3 is required
     # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
-        if(TARGET SDL2::SDL2)
-            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
+    # (The port moved from SDL2 to SDL3 on 2026-12-05: on SteamOS, Bazzite,
+    # Fedora and Arch SDL2 itself is sdl2-compat over SDL3, GitHub #120 #122.)
+    find_package(SDL3 CONFIG QUIET)
+    if(SDL3_FOUND)
+        if(TARGET SDL3::SDL3)
+            target_link_libraries(ps3recomp_runtime PRIVATE SDL3::SDL3)
         else()
-            target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
-            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
+            target_include_directories(ps3recomp_runtime PRIVATE ${SDL3_INCLUDE_DIRS})
+            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL3_LIBRARIES})
         endif()
-        message(STATUS "  SDL2:         found (input + audio backends enabled)")
+        message(STATUS "  SDL3:         found (input + audio backends enabled)")
     else()
         message(FATAL_ERROR
-            "SDL2 not found. It provides the cellPad and cellAudio backends on "
+            "SDL3 not found. It provides the cellPad and cellAudio backends on "
             "non-Windows hosts.\n"
-            "  macOS:  brew install sdl2\n"
-            "  Debian: apt install libsdl2-dev\n"
-            "If SDL2 is installed in a non-standard prefix, pass "
-            "-DCMAKE_PREFIX_PATH=<prefix>.")
+            "  macOS:  brew install sdl3\n"
+            "  Debian / Ubuntu 25.04+: apt install libsdl3-dev\n"
+            "If SDL3 is installed in a non-standard prefix, pass "
+            "-DCMAKE_PREFIX_PATH=<prefix> or -DSDL3_DIR=<its lib/cmake/SDL3>.")
     endif()
 
     find_package(Threads REQUIRED)
@@ -227,44 +231,45 @@ if(PS3RECOMP_RSX_VULKAN)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_VULKAN)
     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
     if(WIN32)
-        # Windows: the backend's window and VkSurface come from SDL2 (pass
-        # -DSDL2_DIR=<SDL2-devel-VC>/cmake), vulkan-1.dll is loaded through
+        # Windows: the backend's window and VkSurface come from SDL3 (pass
+        # -DSDL3_DIR=<SDL3-devel-VC>/cmake), vulkan-1.dll is loaded through
         # win32_posix_min's dlopen, and guest programs need glslang (pass
-        # -Dglslang_DIR=<install>/lib/cmake/glslang). The backend includes
-        # <SDL2/SDL.h>: PS3RECOMP_SDL2_INCLUDE_PARENT is the directory that holds
-        # an SDL2/ folder of the headers.
-        find_package(SDL2 CONFIG REQUIRED)
-        target_link_libraries(ps3recomp_runtime PUBLIC SDL2::SDL2)
+        # -Dglslang_DIR=<install>/lib/cmake/glslang). The sources include
+        # <SDL3/SDL.h>, which the SDL3 package's own include folder has.
+        find_package(SDL3 CONFIG REQUIRED)
+        target_link_libraries(ps3recomp_runtime PUBLIC SDL3::SDL3)
         target_compile_definitions(ps3recomp_runtime PUBLIC SDL_MAIN_HANDLED)
-        # SDL2 is linked anyway, so cellPad can read controllers through SDL's
-        # GameController: DualShock 4/5, Switch Pro and Xbox pads directly,
+        # SDL3 is linked anyway, so cellPad can read controllers through SDL's
+        # gamepad API: DualShock 4/5, Switch Pro and Xbox pads directly,
         # where XInput sees Xbox-style devices only (a DS4 needed DS4Windows
-        # or Steam Input). OFF keeps the XInput backend.
-        option(PS3RECOMP_PAD_SDL2 "Windows: cellPad through SDL2 GameController" ON)
-        if(PS3RECOMP_PAD_SDL2)
-            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL2)
+        # or Steam Input). OFF keeps the XInput backend. (PS3RECOMP_PAD_SDL2,
+        # the SDL2 build's name for it, is still read.)
+        option(PS3RECOMP_PAD_SDL "Windows: cellPad through SDL3's gamepad API" ON)
+        if(DEFINED PS3RECOMP_PAD_SDL2 AND NOT PS3RECOMP_PAD_SDL2)
+            set(PS3RECOMP_PAD_SDL OFF)
         endif()
-        if(PS3RECOMP_SDL2_INCLUDE_PARENT)
-            target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_SDL2_INCLUDE_PARENT}")
+        if(PS3RECOMP_PAD_SDL)
+            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL)
         endif()
         find_package(glslang CONFIG QUIET)
     endif()
     # The Vulkan backend's in-game overlay -- performance HUD and settings menu
     # (libs/video/vk_overlay.cpp) -- on Dear ImGui (third_party/imgui, v1.92.9b,
     # MIT): the core, its Vulkan renderer (entry points loaded at run time like
-    # the backend's: IMGUI_IMPL_VULKAN_NO_PROTOTYPES) and its SDL2 platform side.
+    # the backend's: IMGUI_IMPL_VULKAN_NO_PROTOTYPES) and its SDL3 platform side.
     set(PS3_IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
     set(PS3_VK_OVERLAY_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay_cheats.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay_saves.cpp"   # the system's save-data list (ps3_savedlg.h)
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay_theme.cpp"   # the menus' look: Hero (blue) / Infamous (red)
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay_lang.cpp"    # the menu in Arabic, from right to left, and in Chinese
         "${PS3_IMGUI_DIR}/imgui.cpp"
         "${PS3_IMGUI_DIR}/imgui_draw.cpp"
         "${PS3_IMGUI_DIR}/imgui_tables.cpp"
         "${PS3_IMGUI_DIR}/imgui_widgets.cpp"
         "${PS3_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp"
-        "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl2.cpp")
+        "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp")
     target_sources(ps3recomp_runtime PRIVATE ${PS3_VK_OVERLAY_SOURCES})
     # The include path only for these files (the folder holds a VERSION.txt
     # and other names that must not shadow system headers elsewhere).
@@ -275,17 +280,17 @@ if(PS3RECOMP_RSX_VULKAN)
         "${PS3_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp"
         PROPERTIES COMPILE_DEFINITIONS "IMGUI_IMPL_VULKAN_NO_PROTOTYPES")
     if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        # SDL_endian.h defines _m_prefetch itself unless this guard is set,
-        # and clang-cl in C++ rejects a definition of the builtin.
+        # SDL2's SDL_endian.h defined _m_prefetch itself unless this guard was
+        # set, and clang-cl in C++ rejects a definition of the builtin (kept for SDL3).
         set_property(SOURCE
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_overlay.cpp"
-            "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl2.cpp"
+            "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
             APPEND PROPERTY COMPILE_DEFINITIONS "__PRFCHWINTRIN_H")
     endif()
     set_source_files_properties(
         "${PS3_IMGUI_DIR}/imgui.cpp" "${PS3_IMGUI_DIR}/imgui_draw.cpp"
         "${PS3_IMGUI_DIR}/imgui_tables.cpp" "${PS3_IMGUI_DIR}/imgui_widgets.cpp"
-        "${PS3_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp" "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl2.cpp"
+        "${PS3_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp" "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
         PROPERTIES COMPILE_OPTIONS "-w")   # upstream code
     # [up] NVIDIA DLSS (libs/video/vk_dlss.cpp, PS3RECOMP_UP_DLSS=1): only when NVIDIA's DLSS SDK
     # is in PS3RECOMP_DLSS_SDK (default: deps/dlss beside Vulkan-Headers; include/ + lib/win or
@@ -303,10 +308,9 @@ if(PS3RECOMP_RSX_VULKAN)
     if(PS3RECOMP_DLSS_SDK AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx_vk.h" AND EXISTS "${_ps3_dlss_lib}")
         set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_DLSS=1)
         set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_DLSS_SDK}/include")
-        # where nvngx_dlss.dll sits in the SDK: NGX's second search path after the exe's folder (the build copies it there too)
-        if(WIN32)
-            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS "PS3RECOMP_DLSS_DLL_DIR=\"${PS3RECOMP_DLSS_SDK}/lib/win\"")
-        else()
+        # where the SDK has its library: NGX's second search path after the program's folder. Not on Windows: the build copies nvngx_dlss.dll
+        # beside the program, and a finished engine goes to other PCs, where a folder of this one means nothing
+        if(NOT WIN32)
             set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS "PS3RECOMP_DLSS_DLL_DIR=\"${PS3RECOMP_DLSS_SDK}/lib/linux\"")
         endif()
         target_link_libraries(ps3recomp_runtime PRIVATE "${_ps3_dlss_lib}")
@@ -664,7 +668,7 @@ if(UNIX)
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_hle_nids.py"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/nid_database.py"
                     ${HLE_LIB_SOURCES}
-            COMMENT "Generating the HLE NID -> handler table")
+            COMMENT "Generating the HLE NID -> handler table" VERBATIM)
 
         add_executable(ps3recomp_boot_smoke
             runtime/ppu/tests/boot_main.cpp

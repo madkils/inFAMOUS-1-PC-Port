@@ -54,7 +54,7 @@ extern void spu_halt(spu_context*);
 /* Last 32 drain steps on this host thread (pc), for post-mortems of a run that
  * ended where it should not have (spurs_policy.c, [pm-end]). */
 /* For the drain's inline copy of the plain path below. */
-extern uint8_t g_spu_stack_reset_hint[1024];   /* spu_channels.c */
+extern uint8_t g_spu_stack_reset_hint[SPU_HINT_SLOTS];   /* spu_channels.c */
 extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
 /* 1: none of spu_task_launch_check's diagnostics is set and the inline copy is
  * on (PS3_SPU_DRAIN_INLINE=0 calls the function on every step, as before the
@@ -78,15 +78,37 @@ static void spu_tlc_plain_init(void)
  * PM flow trace) keep it off. */
 PS3_MV_DEF(volatile int, g_spu_direct, , = -1)   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
 /* SPU_CONST_BI_OK (spu_context.h): constant-target `bi` gotos in --const-bi lifts.
- * PS3_SPU_CONST_BI=0 makes every one take the indirect branch again (no re-lift). */
-/* (inF1 port, 2026-12-20) 2 = also the cross-function constant branches of `xfn-bi` images
- * (spu_lifter.py load_xfn_bi; they test g_spu_const_bi > 1); PS3_SPU_CONST_BI=1 = in-function only. */
-PS3_MV_DEF(volatile int, g_spu_const_bi, , = 1)   /* 2 (PS3_SPU_CONST_BI=2) = + xfn-bi: ABBA 2026-12-20 no gain (36-44 x 42-44 fps) */   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
+ * PS3_SPU_CONST_BI=0 makes every one take the indirect branch again (no re-lift).
+ * (dm1, 2026-11-25) 2 = also the sites of SPU_LIFT_GETPC_BI lifts (the get-PC interrupt windows and the conditional
+ * forms; spu_lifter.py), which test g_spu_const_bi > 1: PS3_SPU_GETPC_BI=0 sets 1 = those sites take the indirect
+ * branch as before, every other const-bi site stays a goto. */
+PS3_MV_DEF(volatile int, g_spu_const_bi, , = 2)   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
 __attribute__((constructor)) static void spu_const_bi_init(void)
 {
     const char* e = getenv("PS3_SPU_CONST_BI");
+    const char* g = getenv("PS3_SPU_GETPC_BI");
     if (e && e[0] == '0') g_spu_const_bi = 0;
-    else if (e && e[0] == '2') g_spu_const_bi = 2;
+    else if (!(g && g[0] == '1')) g_spu_const_bi = 1; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+}
+/* (cp1, 2026-11-29) SPU_LIFT_GROUP_ENTRY lifts (spu_lifter.py): the single-chunk function of a chunk inside a merged
+ * group enters the group at that chunk while this is > 0. PS3_SPU_GROUP_ENTRY=0: the chunk functions run their own
+ * bodies, as before (no re-lift). */
+PS3_MV_DEF(volatile int, g_spu_group_entry, , = 1)   /* the game module's copy once bound: ps3_module_vars.h */
+__attribute__((constructor)) static void spu_group_entry_init(void)
+{
+    const char* e = getenv("PS3_SPU_GROUP_ENTRY");
+    if (!(e && e[0] == '1')) g_spu_group_entry = 0; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+}
+/* SPU_LIFT_BI_TARGETS lifts (spu_lifter.py): a computed branch compares its target with the ones the title lists for it.
+ * PS3_SPU_BI_TARGETS: 1 (default) = a listed target in the same lifted function is a goto; 2 = one that is another
+ * function of the image is also a tail call; 0 = every such branch as before. The guard is SPU_CONST_BI_OK, so
+ * PS3_SPU_CONST_BI=0 turns these off too. Tail calls are not the default: the same form for constant targets
+ * (SPU_LIFT_XFN_BI) once made another title slower in play, for a reason that was not found. */
+PS3_MV_DEF(volatile int, g_spu_bi_targets, , = 1)   /* the game module's copy once bound: ps3_module_vars.h */
+__attribute__((constructor)) static void spu_bi_targets_init(void)
+{
+    const char* e = getenv("PS3_SPU_BI_TARGETS");
+    if (e && e[0] >= '0' && e[0] <= '2') g_spu_bi_targets = e[0] - '0';
 }
 static int spu_step_diag(void)
 {
@@ -117,8 +139,8 @@ static __attribute__((noinline)) void spu_task_launch_check_job_end(spu_context*
 void spu_task_launch_check(spu_context* ctx, void* fn)
 {
     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
-    extern uint8_t g_spu_stack_reset_hint[1024];   /* spu_channels.c */
-    if (g_spu_stack_reset_hint[(ctx->pc >> 2) & 1023u])
+    extern uint8_t g_spu_stack_reset_hint[SPU_HINT_SLOTS];   /* spu_channels.c */
+    if (g_spu_stack_reset_hint[SPU_HINT_IDX(ctx->pc)])
         spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
     /* This runs on every drain step -- 3% of all SPU time in a profile of the
      * docks cutscene. The diagnostics below each read an _Atomic flag per call;
@@ -361,27 +383,6 @@ void spu_irq_regs_forget(spu_context* ctx)
     ctx->irq_saved = 0;
 }
 
-/* A job that polls with interrupts on (inFamous 1's sound jobs, LS 0x11070) is interrupted
- * again at every turn, each time two calls deeper than the frame of the turn before: +3 host
- * frames a turn, and a wait of ~660 turns hit SPU_HOST_DEPTH_MAX: the sound SPURS instance
- * faulted ("The SPURS is aborted": a new game went black and silent after the explosion).
- * Far below the limit, drop the abandoned host frames and go on at srr0 from the driver, as
- * for an interrupt the driver itself took. PS3_SPU_IRQ_RESTACK=<depth>, 0 = off. */
-static __attribute__((noinline)) void spu_irq_restack(spu_context* ctx, uint32_t depth)
-{
-    static _Atomic int s_rs = -1; static _Atomic unsigned s_cnt = 0;
-    if (s_rs < 0) { const char* e = getenv("PS3_SPU_IRQ_RESTACK"); s_rs = e && *e ? atoi(e) : 512; }
-    if (s_rs <= 0 || depth < (uint32_t)s_rs) return;
-    const unsigned c = ++s_cnt;
-    if ((c & (c - 1)) == 0)
-        fprintf(stderr, "[spu-restack] #%u spu=%X img=%d iret to 0x%05X at depth %u: host stack dropped\n",
-                c, ctx->spu_id, ctx->image_id, ctx->pc & SPU_LS_MASK, ctx->host_depth);
-    spu_irq_ring_note(ctx, 'D', ctx->host_depth, 0);
-    ctx->irq_frame = 0;
-    extern void spu_restart_dispatch(spu_context*);
-    spu_restart_dispatch(ctx);
-}
-
 int spu_irq_regs_maybe_restore(spu_context* ctx)
 {
     {
@@ -417,7 +418,6 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                       if (s_it && PS3_LOG_FIRST(_n, 200))
                           fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
                                   ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
-                    spu_irq_restack(ctx, f->depth);
                     SPU_LONGJMP(f->env, 1);
                 }
                 if (!f && ctx->host_depth > 0) {
@@ -651,6 +651,21 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
     spu_drain_call_full(ctx, return_pc);
 }
 
+/* PS3_SPU_DRAIN_RESUME (default 1; 0 = the whole walk every time): where a callee goes on instead of returning, ask
+ * spu_indirect_branch's inline cache before walking the slots and the registry (spu_ib_known, spu_channels.c). */
+int spu_ib_known(spu_context* ctx, uint32_t pc);
+static int s_drain_resume = -1;
+static inline int spu_drain_resume_on(void)
+{
+    int v = __atomic_load_n(&s_drain_resume, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_SPU_DRAIN_RESUME");
+        v = !(e && e[0] == '0');
+        __atomic_store_n(&s_drain_resume, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
 {
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
@@ -677,7 +692,7 @@ static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
             /* spu_task_launch_check's no-diagnostics path, inline: the call on
              * every drain step was ~2% of SPU samples on its own. */
             if (__builtin_expect(__atomic_load_n(&s_tlc_plain, __ATOMIC_RELAXED) > 0, 1) && !g_pm_flow_ctx) {
-                if (g_spu_stack_reset_hint[(ctx->pc >> 2) & 1023u])
+                if (g_spu_stack_reset_hint[SPU_HINT_IDX(ctx->pc)])
                     spu_check_stack_reset(ctx, fn);
                 if (ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
                     !ctx->policy_mode && ctx->image_id > 0)
@@ -717,6 +732,12 @@ static void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
+            /* A loop closed by `bi $r0` (r0 = the loop's head or the way out) comes through here on every pass: the
+             * inline cache knows its head after the first. */
+            if (spu_drain_resume_on() && spu_ib_known(ctx, pc)) {
+                g_spu_trampoline_fn = spu_indirect_branch;
+                continue;
+            }
             spu_drain_fn fn = 0;
             int owned = 0;
             for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)

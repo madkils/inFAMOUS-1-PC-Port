@@ -32,6 +32,15 @@
  * PS3_PLACE_PRIO=1: main and RSX threads at THREAD_PRIORITY_ABOVE_NORMAL
  * (=2: HIGHEST). Independent of PS3_CPU_PLACE.
  *
+ * PS3_PLACE_PARKED: what is done while Windows has parked some of the processors this process may use (host_place.c, "Core parking").
+ *   0 nothing; 1 only a line in the log at the end, how many were parked; 2 as 1, and meanwhile each of the picture's threads
+ *   (main, the two RSX threads, the driver's, the jobs') has one processor of its own.
+ *   By itself 2 on up to four processors, 1 on up to eight, nothing above.
+ *
+ * PS3_PLACE_SEAT: the main thread keeps its processor when it wakes others (host_place.c, seat_mode). 0 nothing (default); 1 it
+ *   stands one level above all other threads, and Windows' short raises after a wait are off; 2 only those raises are off; 3 only the
+ *   level. PS3_GUEST_PRIO=0: the game's threads of high priority are not raised (sys_ppu_thread.c).
+ *
  * Call ps3_host_place_self(role) at a thread's entry, on that thread. A thread
  * placed once keeps its first role (ps3_host_place_self_once for call sites a
  * placed thread may also reach).
@@ -48,11 +57,12 @@ enum {
     PS3_PLACE_RSX  = 1,   /* the thread that drains the GCM FIFO and encodes draws */
     PS3_PLACE_SPU  = 2,   /* SPU host threads (SPURS workers, raw SPUs) */
     PS3_PLACE_PPU  = 3,   /* other guest PPU threads */
-    PS3_PLACE_OTHER = 4
+    PS3_PLACE_OTHER = 4,
+    PS3_PLACE_JOB  = 6    /* a thread that runs the game's jobs (wws_dispatch.c): as PS3_PLACE_SPU, and one of the picture's threads */
 };
 
 void ps3_host_place_self(int role);
-void ps3_host_place_sound_self(void);   /* PS3_SOUND_CORE: the title's sound SPU thread, after ps3_host_place_self */
+void ps3_host_place_driver(void* thread);   /* the graphics driver's thread (a HANDLE): the RSX threads' priority, where they have one */
 
 /* Core budget (perf60): the CPUs this process may use (its affinity mask;
  * PS3_HOST_AFFINITY=<hex> sets one, for tests), and whether they are fewer than
@@ -61,12 +71,28 @@ void ps3_host_place_sound_self(void);   /* PS3_SOUND_CORE: the title's sound SPU
 int ps3_host_cpus(void);          /* logical CPUs in the mask */
 int ps3_host_cores(void);         /* physical cores in the mask */
 int ps3_host_core_scarce(void);
+int ps3_host_few_cpus(void);      /* 8 logical ones or fewer, or a laptop's 2 + 8 (host_budget.h): waits sleep soon; PS3_FEW_CPUS=0/1 */
+int ps3_host_avx2(void);
+/* Windows only (0 elsewhere): which of the processors this process may use are parked now, and which it may use */
+unsigned long long ps3_host_parked(unsigned long long* allowed);
+/* (spoons2) the machine's size from what the OS reports, never a timing: fast cores = physical cores of the
+ * highest efficiency class (the P-cores of a hybrid CPU; every core of a uniform one) inside the affinity mask.
+ * "Small CPU" = 6 fast cores or fewer; PS3_SMALL_CPU=0/1 forces the answer (tests on a big PC). Read once;
+ * the first call logs one "[place] small CPU" line. */
+int ps3_host_fast_cores(void);
+int ps3_host_slow_cores(void);       /* efficiency-class cores in the mask (0 on a uniform CPU) */
+int ps3_host_small_cpu(void);
 void ps3_host_place_self_once(int role);   /* no-op if this thread was placed */
 void ps3_host_name_self(const char* nm);   /* (mainperf) thread name unless it has one (Windows) */
 int  ps3_host_place_rsx_sibling(void);      /* (deck, Linux rsxcore) this thread on the RSX core's other CPU */
 /* (main1, ft1; Linux rsxcore, bench only) PS3_CPU_PLACE_MAIN while the game runs: 0 off, 1 core, 2 cpu (host_place.c);
  * PS3_LIVEAB (runtime/diag/ps3_liveab.c) calls it at its flips. Returns the mode in force afterwards. */
 int  ps3_host_place_main_live(int mode);
+/* (specs, 2026-12-07) never a timing (work/maps/specs-not-gauges/AUDIT.md): the TSC's ticks per microsecond from
+ * CPUID 15h / the OS's nominal MHz / CPUID 16h / the brand string (PS3_TSC_CALIB=1: the old timed 2 ms), and the one
+ * "[specs]" start-up line (the Vulkan backend calls it once it knows the GPU; lowend -1 = not asked). */
+double ps3_host_tsc_per_us(void);
+void ps3_host_specs_line(int lowend);
 
 #ifdef __cplusplus
 }

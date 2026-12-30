@@ -331,6 +331,27 @@ static const struct { const char *en, *pt, *fr; } kCfl[] = {
     { "The PS / Xbox / Home button belongs to the system.", "O botão PS / Xbox / Home é do sistema.", "Le bouton PS / Xbox / Home est réservé au système." },
     { "%s: %s cleared", "%s: %s apagado", "%s : %s effacé" }, { "%s: no mouse input", "%s: sem botão do mouse", "%s : pas de souris" },
     { "%s is already on %s", "%s já está em %s", "%s est déjà sur %s" },
+    /* Beta 2 */
+    { "Automatic: what fits this PC", "Automático (deste PC)", "Automatique (ce PC)" },
+    { "Chosen from this PC's graphics card, processor and screen. Change anything and it stays yours.", "Escolhido pela placa de vídeo, pelo processador e pela tela deste PC. O que você mudar à mão fica como você deixou.", "Choisi selon la carte graphique, le processeur et l'écran de ce PC. Ce que vous changez reste à vous." },
+    { "People and cars", "Pessoas e carros", "Passants et voitures" },
+    { "How many people and cars are on the streets. More of them: more work for the processor.", "Quantas pessoas e carros andam na rua. Quanto mais, mais trabalho para o processador.", "Le nombre de passants et de voitures. Plus il y en a, plus le processeur travaille." },
+    { "Half", "Metade", "Moitié" }, { "Three quarters", "Três quartos", "Trois quarts" }, { "The game's", "Igual ao jogo", "Comme le jeu" },
+    { "Half again as many", "Uma vez e meia", "Une fois et demie" }, { "Twice as many", "O dobro", "Le double" }, { "Three times as many", "O triplo", "Le triple" },
+    { "Far shadows", "Sombras distantes", "Ombres lointaines" }, { "All of them", "Completas", "Complètes" }, { "Reduced", "Reduzidas", "Réduites" },
+    { "Reduced: the distant shadows of people and cars move 20 times a second instead of 30. Less work for the processor.", "Reduzidas: as sombras distantes de pessoas e carros se movem 20 vezes por segundo em vez de 30. Menos trabalho para o processador.", "Réduites : les ombres lointaines bougent 20 fois par seconde au lieu de 30. Moins de travail pour le processeur." },
+    { "Full resolution, every person, car and shadow. The heaviest on the graphics card.", "Resolução cheia, com todas as pessoas, carros e sombras. A que mais pesa na placa de vídeo.", "Pleine résolution, tous les passants, voitures et ombres. Le plus lourd pour la carte graphique." },
+    { "Drawn at 67% and enlarged. Lighter on the graphics card, nearly the same picture.", "Desenhado a 67% e ampliado. Mais leve para a placa de vídeo, com imagem quase igual.", "Dessiné à 67 % puis agrandi. Plus léger pour la carte graphique, image presque identique." },
+    { "Drawn at 59%, with lighter far shadows.", "Desenhado a 59%, com sombras distantes mais leves.", "Dessiné à 59 %, avec des ombres lointaines plus légères." },
+    { "Drawn at 50%, with lighter far shadows.", "Desenhado a 50%, com sombras distantes mais leves.", "Dessiné à 50 %, avec des ombres lointaines plus légères." },
+    { "Drawn at 50%, lighter far shadows and half the people and cars. The most fps, the plainest picture.", "Desenhado a 50%, com sombras distantes mais leves e metade das pessoas e carros. O máximo de fps e a imagem mais simples.", "Dessiné à 50 %, ombres lointaines légères et moitié moins de passants et de voitures. Le plus d'images par seconde, l'image la plus simple." },
+    { "720p with the console's own shadows, glow and effects and no upscaler. Light on the graphics card.", "720p com as sombras, o brilho e os efeitos do próprio console, sem ampliação. Leve para a placa de vídeo.", "720p avec les ombres, la lueur et les effets de la console, sans agrandissement. Léger pour la carte graphique." },
+    { "720p with no upscaler, no extra effects, lighter far shadows and half the people and cars: lighter on the card and on the processor.", "720p sem ampliação e sem efeitos extras, sombras distantes mais leves e metade das pessoas e carros: mais leve para a placa de vídeo e para o processador.", "720p sans agrandissement ni effets supplémentaires, ombres légères et moitié moins de passants : plus léger pour la carte et le processeur." },
+    { "Creates a frame between every two of the game's. Smoother to look at, with a little more input delay. While it is on, the game's own frames stop at 90.", "Cria um quadro entre cada dois do jogo. Fica mais fluido de ver, com um pouco mais de atraso nos controles. Ligada, os quadros do próprio jogo param em 90.", "Crée une image entre deux images du jeu. Plus fluide, avec un peu plus de latence. Activée, les images du jeu s'arrêtent à 90." },
+    { "Dynamic resolution", "Resolução dinâmica", "Résolution dynamique" }, { "Lowest resolution", "Resolução mínima", "Résolution minimale" },
+    { "YOUR SAVES", "SEUS SAVES", "VOS SAUVEGARDES" },
+    { "Beta 2, based on the port by Sami Enazi", "Beta 2, feita sobre o port de Sami Enazi", "Bêta 2, d'après le portage de Sami Enazi" },
+    { "Engine: ps3recomp, by Ned Heller", "Motor: ps3recomp, de Ned Heller", "Moteur : ps3recomp, de Ned Heller" },
 };
 
 static const std::unordered_map<std::string, int>& cfl_map(void)

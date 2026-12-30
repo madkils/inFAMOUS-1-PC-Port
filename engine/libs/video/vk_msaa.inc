@@ -37,29 +37,13 @@
  * programs rewritten).
  */
 
-int rsx_msaa_asked(void);   /* rsx_draw_engine.c */
-/* (pause) a session that started with MSAA and then got an upscaling mode, frame generation or MSAA "off" in the menu:
- * from the next pass every draw is 1x (vk_ms_pass), as a session started that way; MSAA comes back when they go.
- * Before, frame generation waited for a restart without saying so (the owner's recording, 2026-12-29). */
-static volatile int s_ms_pause;
-static void vk_ms_pause_tick(void)               /* every present, and before the swapchain is chosen */
-{
-    if (s_ms.n < 2u) return;
-    const int p = rsx_msaa_asked() < 2;
-    if (p == __atomic_load_n(&s_ms_pause, __ATOMIC_RELAXED)) return;
-    __atomic_store_n(&s_ms_pause, p, __ATOMIC_RELEASE);
-    VK_LOG("[aa] MSAA %s\n", p ? "paused: an upscaling mode, frame generation or \"off\" was chosen" : "back on");
-}
-static int vk_ms_on(void) { vk_ms_pause_tick(); return s_ms.n >= 2u && !__atomic_load_n(&s_ms_pause, __ATOMIC_RELAXED); }
 static void vk_ms_read(void)
 {
     if (s_ms.read) return;
     s_ms.read = 1;
     const char* e = getenv("PS3RECOMP_MSAA");
     u32 w = 1u;
-    if (e && atol(e) >= 2 && rsx_msaa_asked() < 2)
-        VK_LOG("[aa] MSAA %s not used: an upscaling mode or frame generation is on, and they smooth the edges themselves\n", e);
-    else if (e && *e && strcmp(e, "off") && strcmp(e, "0")) {
+    if (e && *e && strcmp(e, "off") && strcmp(e, "0")) {
         const long v = atol(e);                 /* "4", "4x" */
         w = v >= 8 ? 8u : v >= 4 ? 4u : v >= 2 ? 2u : 1u;
     }
@@ -68,12 +52,14 @@ static void vk_ms_read(void)
 
 /* Before vkCreateDevice: the extensions MSAA needs, at the front of `out`
  * (0 when off or not offered: the device as before). props2: the instance
- * has VK_KHR_get_physical_device_properties2 (VK_KHR_multiview needs it). */
+ * has VK_KHR_get_physical_device_properties2 (VK_KHR_multiview needs it).
+ * Asked again for the next card when the first could not be used: that one may have been given another setting. */
 static u32 vk_ms_device_exts(const char** out, int props2)
 {
     static const char* const ex[4] = {
         VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_KHR_MAINTENANCE2_EXTENSION_NAME,
         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME };
+    s_ms.read = 0; s_ms.exts = 0;
     vk_ms_read();
     if (s_ms.want < 2u) return 0;
     if (!props2) {
@@ -708,9 +694,8 @@ static const char* const kMsWhy[MSW_N] = { "target not eligible", "reads its tar
  * (into `im`, as before). Called for every draw before its pass is chosen
  * (outside a render pass when it records: it may end the open one). zo: the
  * depth target the draw names when it fits (NULL: none, the scratch). */
-static u32 vk_ms_pass(const vk_eng_pipe* P, u32 n, vk_eng_obj* zo, u32 w, u32 h)
+static u32 vk_ms_pass(int fbf_in, u32 n, vk_eng_obj* zo, u32 w, u32 h)
 {
-    if (__atomic_load_n(&s_ms_pause, __ATOMIC_RELAXED)) return 1u;
     int why = -1, any = zo && zo->ms_elig;
     for (u32 i = 0; i < n; i++) {
         const vk_eng_obj* o = &s_eobj[s_eng_bound.rt[i]];
@@ -718,7 +703,7 @@ static u32 vk_ms_pass(const vk_eng_pipe* P, u32 n, vk_eng_obj* zo, u32 w, u32 h)
         if (why < 0 && (!o->ms_elig || o->w != w || o->h != h)) why = MSW_TARGET;
     }
     if (!any) return 1u;                         /* shadow maps, effects, glow: never multisampled, not counted */
-    if (why < 0 && P->fbf_in) why = MSW_FBF_IN;
+    if (why < 0 && fbf_in) why = MSW_FBF_IN;
     if (why < 0 && zo && !zo->ms_elig) why = MSW_DEPTH;
     if (why < 0 && zo && !zo->ms.img && vk_ms_twin(zo)) why = MSW_TWIN;
     if (why < 0 && zo && zo->ms_ok != vk_ms_full(zo) && vk_ms_unresolve_depth(zo)) why = MSW_DEPTH_STALE;
@@ -747,9 +732,8 @@ static void vk_ms_dirty(vk_eng_obj* o, u32 w, u32 h)
     if (w > o->ms_dw) o->ms_dw = (u16)(w < o->w ? w : o->w);
     if (h > o->ms_dh) o->ms_dh = (u16)(h < o->h ? h : o->h);
 }
-static void vk_ms_note_1x(const vk_eng_pipe* P, u32 n, vk_eng_obj* zo, u32 w, u32 h)
+static void vk_ms_note_1x(const rsx_be_render_state* rs, u32 n, vk_eng_obj* zo, u32 w, u32 h)
 {
-    const rsx_be_render_state* rs = &P->rs;
     if (rs->color_mask || rs->color_mask_mrt)
         for (u32 i = 0; i < n; i++) {
             vk_eng_obj* o = &s_eobj[s_eng_bound.rt[i]];

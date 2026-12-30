@@ -834,6 +834,7 @@ static void fp_shadow_diag_init(void)
  * empty = off everywhere. The changed programs' HLSL differs, so their
  * shader-cache keys (the whole text is hashed) differ too. */
 #define FP_OWNPX_AMD "c70407ba5c029d1c:0,25f427a67ef667f7:0"
+static int s_opx_asked;                  /* a program was looked at: what the card decides is decided */
 static int s_opx_init, s_opx_n, s_opx_how;   /* how: 0 off, 1 AMD default, 2 the user's list, 3 the user's off */
 static u64 s_opx_fp[8]; static u32 s_opx_unit[8];
 static void fp_ownpx_init(void)
@@ -863,14 +864,20 @@ u32 rsx_fp_host_vendor(void) { return __atomic_load_n(&s_opx_vendor, __ATOMIC_AC
 
 int rsx_fp_set_host_vendor(u32 vendor_id)
 {
-    const int late = __atomic_load_n(&s_opx_init, __ATOMIC_ACQUIRE) != 0;
-    if (!late) __atomic_store_n(&s_opx_vendor, vendor_id, __ATOMIC_RELEASE);
+    const int late = __atomic_load_n(&s_opx_asked, __ATOMIC_ACQUIRE) != 0;
+    if (!late && vendor_id != __atomic_exchange_n(&s_opx_vendor, vendor_id, __ATOMIC_ACQ_REL) && __atomic_load_n(&s_opx_init, __ATOMIC_ACQUIRE) == 1) {
+        /* another maker's card than the one before it, which could not be used: decided again */
+        s_opx_n = s_opx_how = 0;
+        __atomic_store_n(&s_fp_nan_mode, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_opx_init, 0, __ATOMIC_RELEASE);
+    }
     fp_ownpx_init();
     return late ? -1 : s_opx_how;
 }
 
 static u32 fp_ownpx_units(const u8* ucode, u32 max_bytes)
 {
+    if (!__atomic_load_n(&s_opx_asked, __ATOMIC_RELAXED)) __atomic_store_n(&s_opx_asked, 1, __ATOMIC_RELEASE);
     fp_ownpx_init();
     if (!s_opx_n) return 0;
     const u64 h = rsx_fp_structural_hash(ucode, max_bytes, 1469598103934665603ull);
@@ -2239,6 +2246,18 @@ static int s_aa_mip, s_aa_cov;
 void rsx_fp_alpha_aa_set(int mip, int cov) { s_aa_mip = mip != 0; s_aa_cov = cov != 0; }
 int  rsx_fp_alpha_aa_mip(void) { return s_aa_mip; }
 int  rsx_fp_alpha_aa_cov(void) { return s_aa_cov; }
+/* (hitch20) Every setting a program's text depends on that can change while the game runs, as a number: a text made
+ * ahead is only the draw's under the same one (vk_text_ahead.inc). The rest is read once, at the first program. */
+u64 rsx_fp_text_settings(void)
+{
+    const float ratio = s_fp_wpos_sx / s_fp_wpos_sy;
+    const float s[2] = { s_fp_wpos_live ? ratio : s_fp_wpos_sx, s_fp_wpos_live ? 1.0f : s_fp_wpos_sy };
+    u32 b[2];
+    memcpy(b, s, sizeof b);
+    const u64 f = (u64)(s_aa_mip != 0) | (u64)(s_aa_cov != 0) << 1 | (u64)(fp_shadow_rsx_order() != 0) << 2 |
+                  (u64)(s_fp_wpos_live != 0) << 3 | (u64)(fp_shadow_soft() & 15) << 4 | (u64)(fp_shadow_d24() & 255) << 8;
+    return (f + 1u) * 0x9E3779B97F4A7C15ull ^ ((u64)b[0] << 32 | b[1]);
+}
 
 /* Insert `text` at `at` (inside hlsl), if it fits. */
 static int fp_aa_insert(char* hlsl, u32 out_size, char* at, const char* text)
@@ -2575,40 +2594,38 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
  * Cube units are skipped: their coordinate is a float3 direction, and
  * RSX_TEX_FMT_UNNORM has no meaning for one.
  */
-/* (inf1) inFamous 1's decals divide the projected texcoord by its own z:
- *     r[N].xy = (tcK / w).xy / (tcK / w).z        then Sample(r[N].xy)
- * where the vertex program writes tcK = (screen uv * clip w, clip w): the fragment's own pixel, as inFAMOUS 2's form.
- * True when r[N] is written exactly once in the whole program, by exactly that statement, before `use`. The refused
- * programs cost one full-target copy per decal draw (~180 a frame, 11 ms of GPU). PS3RECOMP_ENG_FBF_DIVZ=0: refused. */
-static int fbf_divz_reg(const char* hlsl, const char* use, u32 reg)
+/* The second way a program finds its own pixel (inFAMOUS 1's decals): it divides by itself first,
+ *     r[k].xy = tcN.xy / tcN.z          (z = the position's w, as the vertex program leaves it)
+ * and samples at r[k].xy. site: where the Sample's coordinate begins ("((r[k]).xyzw).xy)"). 1 only when the last
+ * write to r[k] before it is that division, both in the program's straight run: no branch or loop between them. */
+static int fbf_own_pixel_reg(const char* hlsl, const char* site)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_FBF_DIVZ"); on = !(e && *e == '0'); }
-    if (!on) return 0;
-    char lhs[16];
-    snprintf(lhs, sizeof lhs, " r[%u].", reg);
-    const size_t ll = strlen(lhs);
-    const char* def = NULL;
-    for (const char* q = hlsl; (q = strstr(q, lhs)) != NULL; q += ll) {
-        const char* p = q + ll;
-        while (*p == 'x' || *p == 'y' || *p == 'z' || *p == 'w') p++;
-        if (strncmp(p, " = ", 3)) continue;             /* a read */
-        if (def) return 0;                              /* written twice */
-        def = q;
+    int k = -1, len = 0;
+    if (sscanf(site, "((r[%d]).xyzw).xy)%n", &k, &len) != 1 || !len || k < 0 || k > 47) return 0;
+    char reg[16];
+    const int rl = snprintf(reg, sizeof reg, " r[%d].", k);
+    const char* def = NULL;                                   /* the last "r[k].<mask> = _v" before the sample */
+    for (const char* q = hlsl; (q = strstr(q, reg)) != NULL && q < site; q += rl) {
+        const char* m = q + rl;
+        while (*m >= 'w' && *m <= 'z') m++;
+        if (m > q + rl && !strncmp(m, " = _v.", 6)) def = q;
     }
-    if (!def || def > use) return 0;
+    if (!def || strncmp(def + rl, "xy = _v.xy; }\n", 14)) return 0;
     const char* line = def;
     while (line > hlsl && line[-1] != '\n') line--;
-    while (*line == ' ' || *line == '\t') line++;
-    for (u32 tcn = 0; tcn < 10; tcn++) {
+    while (*line == ' ') line++;
+    int hit = 0;
+    for (u32 n = 0; n < 10 && !hit; n++) {
         char want[256];
-        snprintf(want, sizeof want,
-                 "{ float4 _v = (float4)((((input.tc%u * _rsx_inv_w(input.position))).xyzw) / "
-                 "(((input.tc%u * _rsx_inv_w(input.position))).zzzz).x); r[%u].xy = _v.xy; }", tcn, tcn, reg);
-        const size_t wl = strlen(want);
-        if (!strncmp(line, want, wl) && (line[wl] == '\n' || line[wl] == '\r')) return 1;
+        const int wl = snprintf(want, sizeof want,
+            "{ float4 _v = (float4)((((input.tc%u * _rsx_inv_w(input.position))).xyzw) / "
+            "(((input.tc%u * _rsx_inv_w(input.position))).zzzz).x); r[%d].xy", n, n, k);
+        hit = !strncmp(line, want, (size_t)wl) && line + wl == def + rl + 2;
     }
-    return 0;
+    if (!hit) return 0;
+    for (const char* q = def; q < site; q++)                  /* every line up to the sample is a plain statement */
+        if (*q == '\n' && strncmp(q + 1 + strspn(q + 1, " "), "{ float4 _v = ", 14)) return 0;
+    return 1;
 }
 
 /* See rsx_fp_decompiler.h. */
@@ -2622,7 +2639,7 @@ int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
     if (!out) return -1;
     u32 ok_units = 0;
     /* Pass 1: which units qualify -- every use of the unit is a Sample at a
-     * projected texcoord. The separate-texture form's declaration
+     * projected texcoord, divided by w or by the program itself. The separate-texture form's declaration
      * ("rsx_texN : register(tN)") is not a use. */
     for (u32 u = 0; u < 16; u++) {
         if (!((unit_mask >> u) & 1u) || att[u] > 3) continue;
@@ -2640,14 +2657,12 @@ int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
                 snprintf(pre, sizeof pre, ".Sample(rsx_samp[%u], ", u);
                 if (strncmp(q + nl, pre, strlen(pre))) continue;
                 const char* arg = q + nl + strlen(pre);
+                if (fbf_own_pixel_reg(hlsl, arg)) { good++; continue; }
                 for (u32 tcn = 0; tcn < 10; tcn++) {
                     char want[96];
                     snprintf(want, sizeof want, "(((input.tc%u * _rsx_inv_w(input.position))).xyzw).xy)", tcn);
                     if (!strncmp(arg, want, strlen(want))) { good++; break; }
                 }
-                u32 reg = 0; int used = 0;                              /* (inf1) see fbf_divz_reg */
-                if (sscanf(arg, "((r[%u]).xyzw).xy)%n", &reg, &used) == 1 && used > 0 && reg < 48 &&
-                    fbf_divz_reg(hlsl, q, reg)) good++;
             }
         }
         if (uses && uses == good) ok_units |= 1u << u;

@@ -1,147 +1,125 @@
-# Folder names with any character in them (GitHub #19, #34): "E:\Decomps & Recomps\...", "C:\Program Files (x86)\...",
-# "inFamous 2 [BCES01229]", a user name or folder in another alphabet. Dot-sourced by tools\setup_common.ps1, tools\port_paths.ps1 and
-# tools\update_check.ps1.
-#   Invoke-Cmd <line> <paths>  cmd.exe for the few things only it does (mklink /J, a .cmd file), each path handed over
-#                              as an environment variable inside double quotes, so no character of a folder's name
-#                              (& ^ % ! ( ) , ; = and others) is ever read as cmd syntax
-#   New-Junction / Remove-Junction / Remove-Tree   links and folders without cmd (Remove-Tree never enters a link)
-#   Test-PlainPath / Get-BuildRoot                 the build tools (CMake, Ninja, the compilers, cmd) are given a
-#                              plain path: a folder whose path they can't take is built through a junction with a
-#                              plain name (%LOCALAPPDATA%\inFAMOUS2-port\b\<id>, else %ProgramData%\..., else the
-#                              system drive's \inFAMOUS2-port-b\<id>)
+﻿# Folder names with any character in them: spaces, umlauts, Arabic letters, [ ] ( ) & % ! ^ and long ones. Dot-sourced.
+#   Get-GamePath <folder>    the same folder under a name the game can open. Its C file functions take the PC's own code page
+#                            only, so a name with other letters becomes its short 8.3 name, or a link with a plain name
+#   Get-BuildRoot <folder>   the same for the build tools (CMake, Ninja, compilers), which take less: a link with a plain name
+#   Invoke-Cmd               cmd.exe for the two things only it does; every path goes to it in an environment variable
+#                            between double quotes, so that no character of a name is ever read as a command
+# The links are junctions (no administrator rights needed) in %LOCALAPPDATA%\inFAMOUS-port\b, else %ProgramData%, else the
+# system drive. A junction is only another name: nothing is copied, and Remove-Junction takes the name away, never the folder.
 
 function Invoke-Cmd([string]$Line, [string[]]$Paths = @()) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $env:WINDIR "System32\cmd.exe")
-    # /s: cmd takes the text between the first and the last quote as is; /v:off: "!" is never a variable
+    $psi = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot "System32\cmd.exe")
+    # /s: cmd takes what is between the first and the last quote as it is; /v:off: "!" is never a variable; /d: no autorun
     $psi.Arguments = '/d /v:off /s /c "' + $Line + '"'
-    for ($i = 0; $i -lt $Paths.Count; $i++) { $psi.EnvironmentVariables["INF2_P$($i + 1)"] = [string]$Paths[$i] }
+    for ($i = 0; $i -lt $Paths.Count; $i++) { $psi.EnvironmentVariables["INF1_P$($i + 1)"] = $Paths[$i] }
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $p = [System.Diagnostics.Process]::Start($psi)
     $err = $p.StandardError.ReadToEndAsync()
-    while ($null -ne ($l = $p.StandardOutput.ReadLine())) { $l }
+    $out = $p.StandardOutput.ReadToEnd()
     $p.WaitForExit()
-    foreach ($l in ($err.Result -split "`r?`n")) { if ($l.Trim()) { $l } }
-    $global:LASTEXITCODE = $p.ExitCode
+    [pscustomobject]@{ Code = $p.ExitCode; Text = ($out + $err.Result).Trim() }
 }
 
-# A path the "ANSI" side of Windows can hold: programs that are not Unicode (csc.exe, which Add-Type runs to
-# compile a few lines of C#; the game's own C file functions) see a name in another alphabet than the PC's
-# "language for non-Unicode programs" as "????".
-function Test-AnsiPath([string]$Path) {
-    $e = [Text.Encoding]::Default
-    $e.GetString($e.GetBytes($Path)) -eq $Path
-}
+function Test-Ascii([string]$Path) { $Path -match '^[\x20-\x7E]*$' }
+# what the code page of this PC can hold: a name in other letters comes back as "????"
+function Test-AnsiPath([string]$Path) { $e = [Text.Encoding]::Default; $e.GetString($e.GetBytes($Path)) -ceq $Path }
 
-# TEMP for this process and what it starts: a user folder named in another alphabet than the PC's language for
-# non-Unicode programs (e.g. Arabic letters on an English Windows) broke Add-Type ("Could not write to output file
-# ...\Temp\xxxx.dll -- The directory name is invalid"). Then its short 8.3 name, else %ProgramData%\inFAMOUS2-port\tmp.
-# An existing folder's path in a form the ANSI side can hold: itself, else its short 8.3 name (the same folder), else $null.
-function Get-AnsiPath([string]$Path) {
-    if (-not $Path -or (Test-AnsiPath $Path)) { return $Path }
-    $short = $null
-    try { $short = @(Invoke-Cmd 'for %I in ("%INF2_P1%") do @echo %~sI' @($Path) | Where-Object { $_.Trim() })[0] } catch {}
-    if ($short) { $short = $short.Trim() }
-    if ($short -and (Test-AnsiPath $short) -and (Test-Path -LiteralPath $short)) { return $short }
-    $null
-}
-
-function Use-AnsiTemp {
-    $t = $env:TEMP
-    if (-not $t -or (Test-AnsiPath $t)) { return }
-    $short = Get-AnsiPath $t
-    if (-not $short) {
-        $base = if ($env:ProgramData -and (Test-AnsiPath $env:ProgramData)) { $env:ProgramData } else { "$(if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' })\" }
-        $short = Join-Path $base "inFAMOUS2-port\tmp"
-        New-Item -ItemType Directory -Force $short | Out-Null
-    }
-    $env:TEMP = $short; $env:TMP = $short
-}
-
-# A junction (no admin needed). Not New-Item: Windows PowerShell 5.1 reads [ ] in -Target as a wildcard (GitHub #19).
+# Another name for something elsewhere? The attribute alone does not say it: every file and folder in OneDrive carries it too,
+# and is as real as any other
+function Test-Link($Item) { [bool]($Item -and ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Item.LinkType -in "Junction", "SymbolicLink") }
+function Test-Junction([string]$Path) { Test-Link (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) }
+# Not New-Item: Windows PowerShell reads [ ] in its -Target as a pattern
 function New-Junction([string]$Link, [string]$Target) {
-    $o = @(Invoke-Cmd 'mklink /J "%INF2_P1%" "%INF2_P2%"' @($Link, $Target))
-    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $Link)) { throw ("mklink: " + ($o -join " ")) }
+    $r = Invoke-Cmd 'mklink /J "%INF1_P1%" "%INF1_P2%"' @($Link, $Target)
+    if ($r.Code -or -not (Test-Junction $Link)) { throw "mklink: $($r.Text)" }
+}
+function Remove-Junction([string]$Link) { if (Test-Junction $Link) { [IO.Directory]::Delete($Link, $false) } }
+
+# An existing folder's short 8.3 name, or "" where the drive keeps none
+function Get-ShortPath([string]$Path) {
+    try { $s = [string](New-Object -ComObject Scripting.FileSystemObject).GetFolder($Path).ShortPath } catch { return "" }
+    if ($s -and [IO.Directory]::Exists($s)) { $s } else { "" }
 }
 
-# The link only, never what it points to (RemoveDirectory removes a junction even when its target is full).
-function Remove-Junction([string]$Link) {
-    $i = Get-Item -LiteralPath $Link -Force -ErrorAction SilentlyContinue
-    if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { [IO.Directory]::Delete($i.FullName, $false) }
+function Get-LinkFolders {
+    if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "inFAMOUS-port\b" }
+    if ($env:ProgramData) { Join-Path $env:ProgramData "inFAMOUS-port\b" }
+    if ($env:SystemDrive) { "$($env:SystemDrive)\inFAMOUS-port-b" }
 }
-
-# A folder and everything in it; a link inside is removed as a link, never entered (game\disc points at the
-# player's own game). Errors are left to the caller's -ErrorAction (default: stop).
-function Remove-Tree([string]$Path) {
-    $top = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if (-not $top) { return }
-    if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        if ($top -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($top.FullName, $false) } else { $top.Delete() }
-        return
-    }
-    if ($top -isnot [IO.DirectoryInfo]) { $top.Attributes = 'Normal'; $top.Delete(); return }
-    $dirs = New-Object System.Collections.Generic.List[string]
-    $stack = New-Object System.Collections.Stack
-    $stack.Push($top)
-    while ($stack.Count) {
-        $d = $stack.Pop(); $dirs.Add($d.FullName)
-        foreach ($e in $d.GetFileSystemInfos()) {
-            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                if ($e -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($e.FullName, $false) } else { $e.Delete() }
-            } elseif ($e -is [IO.DirectoryInfo]) { $stack.Push($e) }
-            else { if ($e.Attributes -band [IO.FileAttributes]::ReadOnly) { $e.Attributes = 'Normal' }; $e.Delete() }
+# For tests: takes away the links that lead into $Below, and then the folders above that are empty, except those in $Keep
+function Remove-LinksInto([string]$Below, [string[]]$Keep) {
+    foreach ($b in Get-LinkFolders) {
+        if (-not [IO.Directory]::Exists($b)) { continue }
+        foreach ($l in [IO.Directory]::GetDirectories($b)) {
+            if (([string]@((Get-Item -LiteralPath $l -Force).Target)[0]).StartsWith("$Below\", [StringComparison]::OrdinalIgnoreCase)) { Remove-Junction $l }
         }
+        for ($d = $b; (Split-Path -Leaf $d) -match '^(b|inFAMOUS-port.*)$' -and $Keep -notcontains $d -and -not [IO.Directory]::GetFileSystemEntries($d).Count; $d = Split-Path -Parent $d) { [IO.Directory]::Delete($d, $false) }
     }
-    for ($i = $dirs.Count - 1; $i -ge 0; $i--) { [IO.Directory]::Delete($dirs[$i], $false) }
 }
 
-# A path every build tool takes as is: a drive letter, then letters, digits, space, _ . - ( ) only (so a
-# "Program Files (x86)" folder keeps building where it always did), and short enough that the build's deepest
-# files stay under Windows' 260-character limit (the engine's object files sit at about twice the folder's
-# length plus 100 characters).
-function Test-PlainPath([string]$Path) {
-    $Path -match '^[A-Za-z]:\\[A-Za-z0-9 _.\-\\()]*$' -and $Path.Length -le 80
-}
-
-# The folder the build tools work in for the port folder $Root: $Root itself when its path is plain, else a
-# junction to it with a plain name (made when -Create and not there yet; the same one every time, so the
-# build files of an update fit). $null when there is no such place (only without -Create; with it: an error
-# that says what to do).
-function Get-BuildRoot([string]$Root, [switch]$Create) {
-    $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-    if (Test-PlainPath $Root) { return $Root }
-    $sha = [Security.Cryptography.SHA1]::Create()
-    $id = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))[0..4] | ForEach-Object { $_.ToString("x2") })
-    $bases = @()
-    if ($env:LOCALAPPDATA) { $bases += Join-Path $env:LOCALAPPDATA "inFAMOUS2-port\b" }
-    if ($env:ProgramData) { $bases += Join-Path $env:ProgramData "inFAMOUS2-port\b" }
-    $sys = if ($env:SystemDrive) { $env:SystemDrive } else { "C:" }
-    $bases += "$sys\inFAMOUS2-port-b"
-    foreach ($b in $bases) {
+# A link with a plain name of at most $Most letters to $Path, the same one every time; "" when none can be made. A place that somebody else on this PC
+# owns is not used: they could point the name at another folder.
+function Get-PlainLink([string]$Path, [int]$Most) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $id = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Path.ToLowerInvariant()))[0..4] | ForEach-Object { $_.ToString("x2") })
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($b in Get-LinkFolders) {
         $link = Join-Path $b $id
-        if (-not (Test-PlainPath $link) -or $link.Length -gt 60) { continue }
-        $i = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-        if ($i) {
-            if ($i.LinkType -eq "Junction" -and ([string]@($i.Target)[0]).TrimEnd('\') -eq $Root) { return $link }
-            if (-not $Create) { continue }
-            if ($i.LinkType -eq "Junction") { Remove-Junction $link } else { continue }   # a folder of something else: not ours
-        }
-        if (-not $Create) { continue }
+        if (-not (Test-PlainPath $link $Most)) { continue }
         try {
-            $di = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($link))
-            if ($di.DriveType -ne [IO.DriveType]::Fixed -or $di.DriveFormat -notin @("NTFS", "ReFS")) { continue }
-            New-Item -ItemType Directory -Force $b -ErrorAction Stop | Out-Null
-            New-Junction $link $Root
+            [void][IO.Directory]::CreateDirectory($b)
+            $owner = (Get-Acl -LiteralPath $b).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notin $me, "S-1-5-32-544", "S-1-5-18") { continue }   # not me, the administrators or Windows
+            if ([IO.Directory]::Exists($link) -or (Test-Junction $link)) {
+                if (-not (Test-Junction $link)) { continue }                 # a folder of something else
+                if (([string]@((Get-Item -LiteralPath $link -Force).Target)[0]).TrimEnd('\') -eq $Path) { return $link }
+                Remove-Junction $link
+            }
+            New-Junction $link $Path
             return $link
         } catch { continue }
     }
-    if ($Create) {
-        throw ("the build tools can't work in a folder whose path has these characters or is this long ($Root), and Setup " +
-               "could not make a short link to it in $($bases -join ', '). Move the port to a folder with a plain name, " +
-               "for example C:\Games\inFAMOUS2, and run Setup again")
-    }
-    $null
+    ""
 }
 
-# (on load: every script that dot-sources this file, and what it starts, gets a TEMP that csc and the game can use)
-Use-AnsiTemp
+# What every build tool takes as it is, and short enough that the build's deepest files stay under Windows' 260 characters
+function Test-PlainPath([string]$Path, [int]$Most = 80) { $Path -match '^[A-Za-z]:\\[A-Za-z0-9 _.\-\\()]*$' -and $Path.Length -le $Most }
+function Test-GamePath([string]$Path) { (Test-Ascii $Path) -and $Path.Length -le 140 }
+
+# "" or why the port cannot live in this folder, before anything is written
+function Test-PortFolder([string]$Path) {
+    $to = "Move the port's folder to a drive of this PC, for example C:\Games\inFAMOUS"
+    if ($Path -match '\\(Rar\$[^\\]*|7z[OES][0-9A-F]{6,}[^\\]*|Temp\d+_[^\\]*\.zip)(\\|$)') { return "The port was started from inside its zip file, and that folder is deleted again.`r`nUnpack the whole zip first (right-click it, Extract All), then start from the unpacked folder." }
+    if ($Path.StartsWith("\\")) { return "The port lies on a network drive: $Path`r`nThe build tools and the game cannot work there. $to" }
+    try { if ((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Path))).DriveType -eq "Network") { return "$([IO.Path]::GetPathRoot($Path)) is a network drive.`r`nThe build tools and the game cannot work there. $to" } } catch {}
+    foreach ($w in $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) {
+        if ($w -and "$Path\".StartsWith("$($w.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase)) { return "The port lies in $w. Windows lets only an administrator write there, and the port needs none.`r`n$to" }
+    }
+    ""
+}
+# The OneDrive folder that $Path lies in, or "" (Desktop and Documents often are in one)
+function Get-CloudFolder([string]$Path) {
+    foreach ($o in $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial) {
+        if ($o -and "$Path\".StartsWith("$($o.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase)) { return $o }
+    }
+    ""
+}
+
+function Get-GamePath([string]$Path) {
+    $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if (Test-GamePath $Path) { return $Path }
+    $s = Get-ShortPath $Path
+    if ($s -and (Test-GamePath $s)) { return $s }
+    $s = Get-PlainLink $Path 100
+    if ($s) { return $s }
+    if (Test-AnsiPath $Path) { return $Path }
+    throw "the game cannot open files in a folder with this name: $Path"
+}
+function Get-BuildRoot([string]$Path) {
+    $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if (Test-PlainPath $Path) { return $Path }
+    $s = Get-PlainLink $Path 60
+    if ($s) { return $s }
+    throw "the build tools cannot work in a folder with this name: $Path"
+}

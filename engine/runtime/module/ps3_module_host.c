@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/ps3_module.h"
+#include "ps3emu/ps3_title.h"
 #include "ps3emu/ps3_cpu.h"
+#include "ps3emu/ps3_problems.h"
 #include "ps3_module_vars.h"   /* (force-included as well; the guard makes it once) */
 
 #if defined(_WIN32)
@@ -182,8 +184,8 @@ static int check_and_bind(const ps3_module_info* m, int is_static)
 #define NV(n) (getenv(n) && *getenv(n) ? getenv(n) : "-")
         fprintf(stderr, "[next] defaults on: lean lift (PS3_MODULE_ABI %u); native job runner (PS3_NATIVE_JOBS=%s, 0 = SPURS); "
                         "native cull 208/209/210 (PS3_NATIVE_CULL=%s); native anim 218 (PS3_NATIVE_ANIM=%s); "
-                        "native world tick/poll/sort (PS3_D=%s, PS3_D_TICK=%s); RSX thread split (PS3_RSX_SPLIT=%s, not when cores are scarce); "
-                        "barrier batching (PS3_RSX_BARBATCH=%s, off on AMD); framebuffer fetch at 1.0 (PS3_RSX_FBF1X=%s, off on AMD or with MSAA); "
+                        "native world tick/poll/sort (PS3_D=%s, PS3_D_TICK=%s); RSX thread split (PS3_RSX_SPLIT=%s); "
+                        "barrier batching (PS3_RSX_BARBATCH=%s, off on AMD); framebuffer fetch at 1.0 (PS3_RSX_FBF1X=%s, off with MSAA); "
                         "sun shadow map 2x (PS3RECOMP_SHADOW_RES=%s, low-end preset 1x); off by default: MSAA (PS3RECOMP_MSAA=%s)\n",
                 (unsigned)PS3_MODULE_ABI, NV("PS3_NATIVE_JOBS"), NV("PS3_NATIVE_CULL"), NV("PS3_NATIVE_ANIM"), NV("PS3_D"),
                 NV("PS3_D_TICK"), NV("PS3_RSX_SPLIT"), NV("PS3_RSX_BARBATCH"), NV("PS3_RSX_FBF1X"),
@@ -200,13 +202,17 @@ static void fail_message(const char* path)
     snprintf(msg, sizeof msg,
              "The game module could not be used:\n\n%s\n\n%s\n\n"
              "It is built on this PC from your own copy of the game. Run Setup again "
-             "(or F2 > Update in the game) to build it for this version.",
+#if PS3_TITLE_INF2
+             "(or F2 > Update in the game) "
+#endif
+             "to build it for this version.",
              path ? path : "(linked in)", s_why);
     fprintf(stderr, "[module] FAILED: %s: %s\n", path ? path : "(linked in)", s_why);
+    ps3_problem("game module", "%s could not be used", path ? ps3_problem_file(path) : "the one linked in");
     fflush(stderr);
 #if defined(_WIN32)
     const char* quiet = getenv("PS3_NO_MSGBOX");
-    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "inFAMOUS 2 port", MB_OK | MB_ICONERROR);
+    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, PS3_TITLE_PORT, MB_OK | MB_ICONERROR);
 #endif
 }
 
@@ -294,16 +300,66 @@ static const char* pick_module_file(void)
              "Run Setup again: on this PC it builds the version for processors without AVX2 (%s). "
              "It runs slower, but it runs.",
              c->brand, c->missing_v3, PS3_MODULE_FILE_V2);
-    fprintf(stderr, "[cpu] FAILED: no module for this processor without AVX2 (no %s)\n", PS3_MODULE_FILE_V2);
+    ps3_problem("game module", "none for this processor without AVX2 (no %s)", PS3_MODULE_FILE_V2);
     fflush(stderr);
 #if defined(_WIN32)
     const char* quiet = getenv("PS3_NO_MSGBOX");
-    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "inFAMOUS 2 port", MB_OK | MB_ICONERROR);
+    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, PS3_TITLE_PORT, MB_OK | MB_ICONERROR);
 #else
     fprintf(stderr, "%s\n", msg);
 #endif
     return 0;
 }
+
+#ifdef _WIN32
+/* (code-prefetch, 2026-12-14) PS3 design: the whole EBOOT is in RAM before the first frame. Windows maps the module (111 MB)
+ * and the exe and reads a code page from the disk when it is first run: on a hard disk 10-60 ms each, and a new place or
+ * power runs many functions for the first time. Caught by the hitch catcher on 2026-12-14: single frames of 60-400 ms, main
+ * standing in another module function at every step, the process's hard faults counting up. So a thread reads both images
+ * through while the game boots (the loading screens hide it). PS3_CODE_PREFETCH=0: off. */
+#include <psapi.h>
+typedef struct { void* base; SIZE_T size; } cp_range;   /* = WIN32_MEMORY_RANGE_ENTRY */
+typedef BOOL (WINAPI* cp_prefetch_fn)(HANDLE, ULONG_PTR, cp_range*, ULONG);
+static DWORD WINAPI code_prefetch_main(void* mod)
+{
+    HMODULE im[2] = { (HMODULE)mod, GetModuleHandleW(NULL) };
+    const cp_prefetch_fn pf = (cp_prefetch_fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");   /* Windows 8+ */
+    const ULONGLONG t0 = GetTickCount64();
+    PROCESS_MEMORY_COUNTERS a, b; a.PageFaultCount = b.PageFaultCount = 0;
+    K32GetProcessMemoryInfo(GetCurrentProcess(), &a, sizeof a);
+    SIZE_T pages = 0; volatile unsigned char sink = 0;
+    for (int i = 0; i < 2; i++) {
+        const unsigned char* p = (const unsigned char*)im[i];
+        if (!p) continue;
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(p + ((const IMAGE_DOS_HEADER*)p)->e_lfanew);
+        const IMAGE_SECTION_HEADER* sc = IMAGE_FIRST_SECTION(nt);
+        for (unsigned k = 0; k < nt->FileHeader.NumberOfSections; k++) {   /* what is in the file, not the zero-filled rest (~190 MB) */
+            const SIZE_T len = sc[k].Misc.VirtualSize < sc[k].SizeOfRawData ? sc[k].Misc.VirtualSize : sc[k].SizeOfRawData;
+            MEMORY_BASIC_INFORMATION mi;
+            if (!len || (sc[k].Characteristics & IMAGE_SCN_MEM_DISCARDABLE) || !(sc[k].Characteristics & IMAGE_SCN_MEM_READ) ||
+                !VirtualQuery(p + sc[k].VirtualAddress, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+            const unsigned char* q = p + sc[k].VirtualAddress;
+            for (SIZE_T o = 0; o < len; o += 4u << 20) {   /* 4 MB at a time: long reads for the disk, then map each page (a read never copies it) */
+                const SIZE_T n = len - o < (4u << 20) ? len - o : (4u << 20);
+                cp_range r = { (void*)(q + o), n };
+                if (pf) pf(GetCurrentProcess(), 1, &r, 0);
+                for (SIZE_T x = 0; x < n; x += 4096) { sink = (unsigned char)(sink + q[o + x]); pages++; }
+            }
+        }
+    }
+    K32GetProcessMemoryInfo(GetCurrentProcess(), &b, sizeof b);
+    fprintf(stderr, "[code-prefetch] %llu MB of program code in memory after %llu ms (%lu page faults in the process meanwhile)\n",
+            (unsigned long long)(pages >> 8), (unsigned long long)(GetTickCount64() - t0), (unsigned long)(b.PageFaultCount - a.PageFaultCount));
+    return 0;
+}
+static void code_prefetch_start(HMODULE mod)
+{
+    const char* e = getenv("PS3_CODE_PREFETCH");
+    if (e && e[0] == '0') { fprintf(stderr, "[code-prefetch] off\n"); return; }
+    HANDLE t = CreateThread(NULL, 1u << 16, code_prefetch_main, (void*)mod, 0, NULL);
+    if (t) CloseHandle(t);
+}
+#endif
 
 int ps3_module_attach(void)
 {
@@ -367,6 +423,9 @@ int ps3_module_attach(void)
         fail_message(upath);
         return -1;
     }
+#ifdef _WIN32
+    code_prefetch_start(h);
+#endif
     return 0;
 }
 

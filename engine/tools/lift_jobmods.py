@@ -123,6 +123,28 @@ def switch_table_targets(raw, base=BASE):
 
 
 
+def module_extra_funcs(specs, paths):
+    """{module name: [LS address]} from the --extra-funcs MODULE=ADDR,... arguments.
+    A module that is not there or an address outside it is an error: the entry
+    would be missing at run time without a word."""
+    size = {os.path.splitext(os.path.basename(p))[0]: os.path.getsize(p) for p in paths}
+    out = {}
+    for spec in specs:
+        name, _, addrs = spec.partition("=")
+        name = name.strip()
+        if name not in size:
+            sys.exit(f"--extra-funcs {spec!r}: no module {name!r} (want MODULE=ADDR[,ADDR...])")
+        for a in (x.strip() for x in addrs.split(",")):
+            if not a:
+                continue
+            v = int(a, 0)
+            if v % 4 or not (BASE + 0x30 <= v < BASE + size[name]):
+                sys.exit(f"--extra-funcs {spec!r}: {a} is not an instruction of {name}")
+            out.setdefault(name, []).append(v)
+    return out
+
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -135,6 +157,12 @@ def main():
     ap.add_argument("--symbol-prefix", default="port", metavar="NAME",
                     help="C symbol prefix for the registration functions, so two "
                          "ports linked in one tree cannot collide (default: port).")
+    ap.add_argument("--extra-funcs", action="append", default=[],
+                    metavar="MODULE=ADDR[,ADDR...]",
+                    help="Extra function entries (LS addresses) for one module. Repeatable. "
+                         "For branch targets that no scan finds: an entry of a jump table with "
+                         "holes, a computed branch into an unrolled loop. Without an entry the "
+                         "runtime interprets the code from there to the next lifted address.")
     args = ap.parse_args()
     JOBMODS = args.jobmods
     OUTDIR  = args.out
@@ -145,6 +173,7 @@ def main():
     mods = sorted(glob.glob(os.path.join(JOBMODS, "*.bin")))
     if not mods:
         sys.exit(f"no jobmod_*.bin in {JOBMODS} -- run extract_jobmods.py first")
+    extra = module_extra_funcs(args.extra_funcs, mods)
     os.makedirs(OUTDIR, exist_ok=True)
     manifest = []
     tmp_elf = os.path.join(OUTDIR, "_tmp.elf")
@@ -183,6 +212,7 @@ def main():
         inside.append(hex(BASE + 0x30))
         inside += [hex(a) for a in manual_link_targets(raw)]
         inside += [hex(a) for a in switch_table_targets(raw)]
+        inside += [hex(a) for a in extra.get(name, [])]
         if inside:
             cmd += ["--extra-funcs", ",".join(inside)]
         r = subprocess.run(cmd, capture_output=True, text=True)

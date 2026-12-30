@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="392" viewBox="0 0 760 392" font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif">
+<title>Frames per second without a limit</title>
+<rect width="760" height="392" rx="12" fill="#fcfcfb"/>
+<text x="24" y="36" font-size="19" font-weight="600" fill="#0b0b0b">Frames per second without a limit</text>
+<text x="24" y="58" font-size="13" fill="#52514e">1920 x 1080, i5-13600K and RTX 2070 SUPER. The gray bars: the same PC held to four of its slow cores</text>
+<line x1="210.0" y1="78" x2="210.0" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="210.0" y="354" font-size="11" text-anchor="middle" fill="#52514e">0</text>
+<line x1="276.7" y1="78" x2="276.7" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="276.7" y="354" font-size="11" text-anchor="middle" fill="#52514e">50</text>
+<line x1="343.3" y1="78" x2="343.3" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="343.3" y="354" font-size="11" text-anchor="middle" fill="#52514e">100</text>
+<line x1="410.0" y1="78" x2="410.0" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="410.0" y="354" font-size="11" text-anchor="middle" fill="#52514e">150</text>
+<line x1="476.7" y1="78" x2="476.7" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="476.7" y="354" font-size="11" text-anchor="middle" fill="#52514e">200</text>
+<line x1="543.3" y1="78" x2="543.3" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="543.3" y="354" font-size="11" text-anchor="middle" fill="#52514e">250</text>
+<line x1="610.0" y1="78" x2="610.0" y2="338" stroke="#e4e3df" stroke-width="1"/>
+<text x="610.0" y="354" font-size="11" text-anchor="middle" fill="#52514e">300</text>
+<text x="610.0" y="372" font-size="11" text-anchor="end" fill="#52514e">frames per second (higher is better)</text>
+<text x="198.0" y="114" font-size="13.5" font-weight="600" text-anchor="end" fill="#0b0b0b">Rooftop, night</text>
+<path d="M210.0,86 H543.3 Q547.3,86 547.3,90 V104 Q547.3,108 543.3,108 H210.0 Z" fill="#2a78d6"><title>Rooftop, night, the whole PC: 253</title></path>
+<text x="555.3" y="102" font-size="13" font-weight="700" fill="#0b0b0b">253<tspan font-size="11" font-weight="400" fill="#52514e">  the whole PC</tspan></text>
+<path d="M210.0,110 H472.7 Q476.7,110 476.7,114 V128 Q476.7,132 472.7,132 H210.0 Z" fill="#9b9a94"><title>Rooftop, night, four slow cores only: 200</title></path>
+<text x="484.7" y="126" font-size="13" font-weight="500" fill="#52514e">200<tspan font-size="11" font-weight="400" fill="#52514e">  four slow cores only</tspan></text>
+<text x="198.0" y="178" font-size="13.5" font-weight="600" text-anchor="end" fill="#0b0b0b">Waterfront, night</text>
+<path d="M210.0,150 H536.7 Q540.7,150 540.7,154 V168 Q540.7,172 536.7,172 H210.0 Z" fill="#2a78d6"><title>Waterfront, night, the whole PC: 248</title></path>
+<text x="548.7" y="166" font-size="13" font-weight="700" fill="#0b0b0b">248<tspan font-size="11" font-weight="400" fill="#52514e">  the whole PC</tspan></text>
+<path d="M210.0,174 H410.0 Q414.0,174 414.0,178 V192 Q414.0,196 410.0,196 H210.0 Z" fill="#9b9a94"><title>Waterfront, night, four slow cores only: 153</title></path>
+<text x="422.0" y="190" font-size="13" font-weight="500" fill="#52514e">153<tspan font-size="11" font-weight="400" fill="#52514e">  four slow cores only</tspan></text>
+<text x="198.0" y="242" font-size="13.5" font-weight="600" text-anchor="end" fill="#0b0b0b">Streets in fog</text>
+<path d="M210.0,214 H559.3 Q563.3,214 563.3,218 V232 Q563.3,236 559.3,236 H210.0 Z" fill="#2a78d6"><title>Streets in fog, the whole PC: 265</title></path>
+<text x="571.3" y="230" font-size="13" font-weight="700" fill="#0b0b0b">265<tspan font-size="11" font-weight="400" fill="#52514e">  the whole PC</tspan></text>
+<path d="M210.0,238 H452.7 Q456.7,238 456.7,242 V256 Q456.7,260 452.7,260 H210.0 Z" fill="#9b9a94"><title>Streets in fog, four slow cores only: 185</title></path>
+<text x="464.7" y="254" font-size="13" font-weight="500" fill="#52514e">185<tspan font-size="11" font-weight="400" fill="#52514e">  four slow cores only</tspan></text>
+<text x="198.0" y="306" font-size="13.5" font-weight="600" text-anchor="end" fill="#0b0b0b">The same streets, by day</text>
+<path d="M210.0,278 H576.7 Q580.7,278 580.7,282 V296 Q580.7,300 576.7,300 H210.0 Z" fill="#2a78d6"><title>The same streets, by day, the whole PC: 278</title></path>
+<text x="588.7" y="294" font-size="13" font-weight="700" fill="#0b0b0b">278<tspan font-size="11" font-weight="400" fill="#52514e">  the whole PC</tspan></text>
+<path d="M210.0,302 H455.3 Q459.3,302 459.3,306 V320 Q459.3,324 455.3,324 H210.0 Z" fill="#9b9a94"><title>The same streets, by day, four slow cores only: 187</title></path>
+<text x="467.3" y="318" font-size="13" font-weight="500" fill="#52514e">187<tspan font-size="11" font-weight="400" fill="#52514e">  four slow cores only</tspan></text>
+<line x1="250.0" y1="78" x2="250.0" y2="338" stroke="#0b0b0b" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="250.0" y="372" font-size="11" font-weight="600" text-anchor="middle" fill="#0b0b0b">PS3: about 30</text>
+</svg>

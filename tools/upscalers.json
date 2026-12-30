@@ -1,0 +1,43 @@
+{
+ "dlss": {
+  "label": "NVIDIA DLSS 310.9.16",
+  "folder": "dlss",
+  "url": "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/",
+  "license": "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt",
+  "files": [
+   {"path": "LICENSE.txt", "to": "LICENSE.txt", "size": 26620, "sha256": "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0"},
+   {"path": "include/nvsdk_ngx.h", "to": "include/nvsdk_ngx.h", "size": 40289, "sha256": "dc38e7467cf415379c9d12ae1b6e4a494c453ed92720fb53e92aecb523e7b848"},
+   {"path": "include/nvsdk_ngx_defs.h", "to": "include/nvsdk_ngx_defs.h", "size": 44313, "sha256": "ea23f33497cd274860d1c25a97644fce807dcb0037c594547203343103fad03e"},
+   {"path": "include/nvsdk_ngx_defs_vk.h", "to": "include/nvsdk_ngx_defs_vk.h", "size": 3196, "sha256": "0a24d0861ace7d6b9362a67b7f08bea1b33ea123c5ce730b19133de8a891d031"},
+   {"path": "include/nvsdk_ngx_helpers.h", "to": "include/nvsdk_ngx_helpers.h", "size": 5317, "sha256": "5bcbadfe7478b802cf6d3aca4dc5ddd7d0889b99726e69c63f9e9bd555f44471"},
+   {"path": "include/nvsdk_ngx_helpers_vk.h", "to": "include/nvsdk_ngx_helpers_vk.h", "size": 19720, "sha256": "c192bff72138f12f770db48e12c1d8f712dfc81ea0e8e055ebb27d8dd1b31623"},
+   {"path": "include/nvsdk_ngx_params.h", "to": "include/nvsdk_ngx_params.h", "size": 7744, "sha256": "943bc8cc5cdae03b6303016fbad3183636f2335ae27a2d18776798c3b4efabbc"},
+   {"path": "include/nvsdk_ngx_vk.h", "to": "include/nvsdk_ngx_vk.h", "size": 38382, "sha256": "2d364ce7132881eb669e9498fd570d74cba563b1fbebc82c235f8e1ad2dd8b6d"},
+   {"path": "lib/Windows_x86_64/khr/x64/nvsdk_ngx_khr_s.lib", "to": "lib/win/nvsdk_ngx_khr_s.lib", "size": 4740774, "sha256": "2534d5fb31a38a7b37b11869272915d1f18c4b484ffd61a0b36956bab9ab739e"},
+   {"path": "lib/Windows_x86_64/rel/nvngx_dlss.dll", "to": "lib/win/nvngx_dlss.dll", "size": 58956912, "sha256": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e"}
+  ]
+ },
+ "fidelityfx": {
+  "label": "AMD FidelityFX SDK 2.4.0",
+  "folder": "fidelityfx-sdk-2.4.0",
+  "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/",
+  "license": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/docs/license.md",
+  "files": [
+   {"path": "docs/license.md", "to": "docs/license.md", "size": 65681, "sha256": "410f9c138e766e846acf2dc93db768198def0293a017d7e3296815b451688dbe"},
+   {"path": "Kits/FidelityFX/api/include/ffx_api.h", "to": "Kits/FidelityFX/api/include/ffx_api.h", "size": 10848, "sha256": "4d9dcf243ef5efbf03340a02f16b51a22053243a22e8a9a0b3ce91c26982b4bf"},
+   {"path": "Kits/FidelityFX/api/include/ffx_api_types.h", "to": "Kits/FidelityFX/api/include/ffx_api_types.h", "size": 13637, "sha256": "53f07c113a9ba493f297656e4481b6539aed0afc9f3cc8da682aa477d270c46c"},
+   {"path": "Kits/FidelityFX/api/include/vk/ffx_api_vk.h", "to": "Kits/FidelityFX/api/include/vk/ffx_api_vk.h", "size": 12253, "sha256": "09ac1855bc4c2f711243d6982909385072ca3f8d30db44d1a82ee5bd637832ad"},
+   {"path": "Kits/FidelityFX/upscalers/include/ffx_upscale.h", "to": "Kits/FidelityFX/upscalers/include/ffx_upscale.h", "size": 19576, "sha256": "13091e7fe5fd9c82b1fb7c044b9f08f664d9653f599d2ea500738709236fca4d"},
+   {"path": "Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll", "to": "Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll", "size": 39184, "sha256": "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9"},
+   {"path": "Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll", "to": "Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll", "size": 36135696, "sha256": "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7"},
+   {"path": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h", "to": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h", "size": 26606, "sha256": "bc78a18aa95f5157b4699b0602700592b624788c5bc55d1762cb46a1b6557ca1"},
+   {"path": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration.hpp", "to": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration.hpp", "size": 5939, "sha256": "43854713e6e95f28a1dab783c20879f3c6cc465281ef8ad1c1a55d81c91a4a8d"},
+   {"path": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration_api_types.h", "to": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration_api_types.h", "size": 4976, "sha256": "396596af3df63310674e8036abd2ad0fcd061e61334e7a2c76653a2be3c686b4"},
+   {"path": "Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h", "to": "Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h", "size": 10575, "sha256": "8ddb1cb78f83caf3598509df4968e84c851504cd6c00d9923261a5fc2c7ef0ed"},
+   {"path": "Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.hpp", "to": "Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.hpp", "size": 5199, "sha256": "c4a4e2d7a97e92216d66d698216dcff690babce58e92671296353f479e27139c"},
+   {"path": "Kits/FidelityFX/framegeneration/include/vk/ffx_api_framegeneration_vk.h", "to": "Kits/FidelityFX/framegeneration/include/vk/ffx_api_framegeneration_vk.h", "size": 11044, "sha256": "321d3138005757759d9ee05281d3dcd4cc2c3608bc1d524f9b1d0a6dadd49f61"},
+   {"path": "Kits/FidelityFX/framegeneration/include/vk/ffx_api_framegeneration_vk.hpp", "to": "Kits/FidelityFX/framegeneration/include/vk/ffx_api_framegeneration_vk.hpp", "size": 5067, "sha256": "418b481f9128ed79205c602b0bb6804b3f495258d82a5b887d36db5c04bf7239"},
+   {"path": "Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll", "to": "Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll", "size": 36806928, "sha256": "d002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4"}
+  ]
+ }
+}

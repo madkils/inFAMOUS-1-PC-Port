@@ -1,7 +1,7 @@
 /*
  * vk_overlay -- the Vulkan backend's in-game overlay: a performance HUD and
  * the PC settings menu, drawn with Dear ImGui (third_party/imgui v1.92.9b:
- * imgui_impl_vulkan + imgui_impl_sdl2) on the swapchain image after the
+ * imgui_impl_vulkan + imgui_impl_sdl3) on the swapchain image after the
  * game's frame is blitted into it. The design and most of the menu follow
  * the Metal backend's ps3_overlay.mm.
  *
@@ -26,8 +26,8 @@
  *
  * Settings (environment variable names; menu changes apply at once where the
  * module supports it, see include/ps3emu/ps3_settings.h, and are saved):
- *   PS3_OVERLAY_INI=<path>   the settings file; unset = %APPDATA%\inFAMOUS2-port\settings.ini
- *                            (~/.config/infamous2-port/settings.ini off Windows); set but
+ *   PS3_OVERLAY_INI=<path>   the settings file; unset = settings.ini in %APPDATA%\<PS3_TITLE_DIR_WIN>
+ *                            (~/.config/<PS3_TITLE_DIR_XDG> off Windows); set but
  *                            empty = nothing is read or saved (test runs)
  *   PS3_OVERLAY_DEFAULTS="K=V;K=V"  defaults below the file (a launcher's own defaults)
  *   Priority: a variable set when the game starts > the file > PS3_OVERLAY_DEFAULTS
@@ -134,7 +134,9 @@ extern volatile int g_vk_overlay_on_worker;
  * little video memory (vram_mb, 4.5 GB or less) or integrated graphics starts
  * with the menu's "Low-end PC" values for the settings the player has not
  * chosen (vk_overlay_lowend.inc). Returns how many it changed. */
-int  vk_overlay_lowend_auto(unsigned vram_mb, int integrated, const char* gpu_name);
+int  vk_overlay_lowend_auto(unsigned vram_mb, int integrated, int half_floats /* -1 unknown */, const char* gpu_name);
+/* (specs) the decision vk_overlay_lowend_auto made: -1 not asked (headless), 0 standard, 1 low-end */
+int  vk_overlay_lowend_state(void);
 
 /* Window teardown (device alive and idle): frees everything. */
 void vk_overlay_shutdown(void);

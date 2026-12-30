@@ -24,10 +24,19 @@ static ps3_lim s_lim_timer = PS3_LIM_INIT("timer", SYS_TIMER_MAX);
 static LARGE_INTEGER s_qpc_freq;
 static int           s_qpc_init = 0;
 
+/* (native/main) PS3_FAST_TB=0 = the guest clock divides as before. The #15 player's freezes (i7-3770) had 16-32% of
+ * the main thread's samples in ntdll!RtlQueryPerformanceCounter: main was polling (0xB1388's usleep(3) + mftb loop and
+ * the like), and every mftb read paid QPC plus two 64-bit divisions (DIV r64: ~40-90 cycles each on Ivy Bridge).
+ * Default: one 64x64->128 multiply by PS3_TIMEBASE_FREQ / QPC frequency in 32.32 fixed point (the error is under
+ * 1 tick per 2^32 QPC ticks: ~0.1 us after an hour; monotonic as before). */
+static uint64_t s_tb_mul;            /* 0 = the old divisions */
 static void ensure_qpc_init(void)
 {
     if (!s_qpc_init) {
         QueryPerformanceFrequency(&s_qpc_freq);
+        const char* e = getenv("PS3_FAST_TB");
+        if (!(e && e[0] == '0') && s_qpc_freq.QuadPart > 0)
+            s_tb_mul = (PS3_TIMEBASE_FREQ << 32) / (uint64_t)s_qpc_freq.QuadPart;   /* 79.8e6 << 32 < 2^64: no 128-bit divide */
         s_qpc_init = 1;
     }
 }
@@ -155,8 +164,14 @@ uint64_t ppu_timebase_framestep_us(void)
     return atomic_load(&s_fs_now) * 1000000ull / PS3_TIMEBASE_FREQ;
 }
 
+/* A title's test clock: until it is called with 0, the calling thread reads this value and nothing else. For the one moment in
+ * which a game measures its frame: every other thread, and every other wait of this one, goes on in real time. */
+static PPU_THREAD_LOCAL uint64_t t_pinned;
+void ppu_timebase_pin(uint64_t tb) { t_pinned = tb; }
+
 uint64_t ppu_timebase_now(void)
 {
+    if (__builtin_expect(t_pinned != 0, 0)) return t_pinned;
     if (__builtin_expect(atomic_load_explicit(&s_fs_armed, memory_order_relaxed), 0)) {
         uint64_t v = atomic_fetch_add(&s_fs_now, 1) + 1;
         const uint64_t r = ppu_timebase_now_real(), lf = atomic_load(&s_fs_flip_real);
@@ -217,6 +232,7 @@ static uint64_t ppu_timebase_raw(void)
     QueryPerformanceCounter(&now);
     if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
     uint64_t d = (uint64_t)(now.QuadPart - t0);
+    if (__builtin_expect(s_tb_mul != 0, 1)) return (uint64_t)(((unsigned __int128)d * s_tb_mul) >> 32);
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
@@ -271,6 +287,11 @@ static void fs_note_sleep(const ppu_context* ctx, uint64_t usec)
 }
 
 int (*volatile g_ps3_usleep_hook)(ppu_context* ctx, uint64_t usec);
+/* (native/main) PS3_IO_WAIT (libs/game/inf2_iowait.c): the game's stream-queue polls wait on the file thread's progress
+ * instead of spinning usleep(3); called before g_ps3_usleep_hook, 1 = it waited for the guest. g_ps3_io_note(1) after a
+ * file read, (0) at every syscall / HLE entry: the title code wakes the waiting main thread from the file thread. */
+int (*volatile g_ps3_iowait_hook)(ppu_context* ctx, uint64_t usec);
+void (*volatile g_ps3_io_note)(int read_done);
 /* With PS3_LABEL_WAKE on: called when the RSX writes one of its labels (libs/spurs/wws_runner.c sets it while
  * perf064's kick-wake owns the light kicker's sleeps, so the kicker re-polls on the label write as well as on
  * the main thread's wait). NULL otherwise. */
@@ -528,6 +549,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     if (__builtin_expect(s_lw_on < 0, 0)) lw_init();
     /* A title's own pacing of a guest thread's sleeps (perf064: inFAMOUS 2's light-task kicker,
      * libs/spurs/wws_runner.c "kick-wake", which also wakes on C6's labels): 1 = it slept for the guest. */
+    { int (*const h)(ppu_context*, uint64_t) = g_ps3_iowait_hook;   /* (native/main) PS3_IO_WAIT */
+      if (h && h(ctx, usec)) return CELL_OK; }
     { int (*const h)(ppu_context*, uint64_t) = g_ps3_usleep_hook;
       if (h && h(ctx, usec)) return CELL_OK; }
     /* (C6) without kick-wake (PS3_KICK_WAKE=0): the light kicker's polls end when the RSX writes their label */
@@ -833,6 +856,33 @@ static DWORD WINAPI timer_thread_proc(LPVOID param)
 {
     sys_timer_info* t = (sys_timer_info*)param;
 
+    /* On the PS3 the timer belongs to the system: no thread of the game holds it up, and its beats do not drift. Here it was a
+     * thread of normal priority that slept whole milliseconds. On four cores the threads of the picture, which are raised
+     * there, held it up for more than 42 ms now and then; the game's sound driver, which waits for it, then found its ring
+     * once round and left it silent for another 43 ms. PS3_TIMER_EXACT=0 = as before. */
+    { const char* const e = getenv("PS3_TIMER_EXACT");
+      HANDLE tm = e && *e == '0' ? NULL : CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+      if (tm) {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+          ensure_qpc_init();
+          const HANDLE hs[2] = { t->stop_event, tm };
+          LARGE_INTEGER now; QueryPerformanceCounter(&now);
+          const int64_t t0 = now.QuadPart, freq = s_qpc_freq.QuadPart;
+          uint64_t beat = 0;
+          while (t->running) {
+              /* the next beat still to come: those that passed meanwhile are left out, as when the queue is full */
+              QueryPerformanceCounter(&now);
+              const uint64_t us = (uint64_t)((double)(now.QuadPart - t0) * 1e6 / (double)freq), due = us / t->period_usec + 1;
+              beat = due > beat ? due : beat + 1;
+              LARGE_INTEGER in; in.QuadPart = -(LONGLONG)((beat * t->period_usec - us) * 10);
+              if (!SetWaitableTimer(tm, &in, 0, NULL, NULL, FALSE)) { Sleep(1); }
+              else if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+              if (t->running) timer_send_event(t);
+          }
+          CloseHandle(tm);
+          return 0;
+      } }
+
     while (t->running) {
         DWORD ms = (DWORD)(t->period_usec / 1000);
         if (ms == 0) ms = 1;
@@ -902,12 +952,14 @@ static void timer_send_event(sys_timer_info* t)
     pthread_mutex_lock(&q->lock);
 #endif
 
+    int pushed = 0;
     if (q->count < q->capacity) {
         q->buffer[q->tail] = evt;
         q->tail = (q->tail + 1) % q->capacity;
         q->count++;
+        pushed = 1;
 #ifdef _WIN32
-        WakeConditionVariable(&q->not_empty);
+        if (!ps3_pc_sync_on()) WakeConditionVariable(&q->not_empty);
 #else
         pthread_cond_signal(&q->not_empty);
 #endif
@@ -915,8 +967,10 @@ static void timer_send_event(sys_timer_info* t)
 
 #ifdef _WIN32
     LeaveCriticalSection(&q->lock);
+    if (pushed && ps3_pc_sync_on()) WakeConditionVariable(&q->not_empty);   /* as in sys_event.c, event_queue_push */
 #else
     pthread_mutex_unlock(&q->lock);
+    (void)pushed;
 #endif
 }
 
@@ -1084,6 +1138,7 @@ int64_t sys_timer_start(ppu_context* ctx)
 
     t->period_usec = period;
     t->running     = 1;
+    { static int n; if (PS3_LOG_FIRST(n, 8)) fprintf(stderr, "[sys_timer] timer %u beats every %llu us\n", timer_id, (unsigned long long)period); }
 
 #ifdef _WIN32
     t->stop_event    = CreateEventA(NULL, TRUE, FALSE, NULL);

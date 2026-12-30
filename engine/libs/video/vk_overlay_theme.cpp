@@ -5,6 +5,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include "../../include/ps3emu/ps3_title.h"
 
 static ImVec4 mix(const ImVec4& a, const ImVec4& b, float t)
 {
@@ -45,7 +46,7 @@ static const VkOvTheme kCflTheme = {
     ImVec4(0.24f, 0.17f, 0.03f, 1.0f),
     SD_PANELS
 };
-static bool is_cfl(void) { static int v = -1; if (v < 0) { const char* e = getenv("PS3_TITLE"); const char* m = getenv("PS3_CFL_MENU"); v = e && !strcmp(e, "inFamous") && !(m && *m == '0'); } return v != 0; }
+static bool is_cfl(void) { static int v = -1; if (v < 0) { const char* m = getenv("PS3_CFL_MENU"); v = !PS3_TITLE_INF2 && !(m && *m == '0'); } return v != 0; }
 
 static int     s_red;
 static ImFont* s_bold;
@@ -55,6 +56,9 @@ int  vk_ov_theme_red(void) { return s_red; }
 void vk_ov_theme_select(int red) { s_red = red ? 1 : 0; }
 void vk_ov_theme_set_bold(ImFont* f) { s_bold = f; }
 ImFont* vk_ov_theme_bold(void) { return s_bold; }
+static ImFont* s_plain;
+void vk_ov_theme_set_plain(ImFont* f) { s_plain = f; }
+ImFont* vk_ov_theme_plain(void) { return s_plain; }
 
 int vk_ov_theme_parse(const char* v)
 {

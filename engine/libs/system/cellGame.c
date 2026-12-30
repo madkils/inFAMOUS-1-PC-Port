@@ -25,6 +25,7 @@
 #  include <unistd.h>
 #  include <sys/types.h>
 #  include <sys/statvfs.h>
+#  include <dirent.h>
 #  define HOST_MKDIR(p) mkdir(p, 0755)
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
@@ -308,6 +309,9 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
         printf("[cellGame] PARAM.SFO not read ('%s'); keeping title id '%s'\n",
                sfo_path, s_title_id);
     }
+    /* a copy from the PlayStation Store says "HG": a game on the hard disk (its paths: ppu_fs_install.h, from_store) */
+    if (sfo_read_string(sfo_path, "CATEGORY", tmp, sizeof(tmp)) == 0 && !strcmp(tmp, "HG"))
+        s_game_type = CELL_GAME_GAMETYPE_HDD;
     if (sfo_read_string(sfo_path, "TITLE", tmp, sizeof(tmp)) == 0 && tmp[0]) {
         strncpy(s_title, tmp, sizeof(s_title) - 1); s_title[sizeof(s_title) - 1] = '\0';
     }
@@ -469,6 +473,49 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     return CELL_GAME_RET_NONE;
 }
 
+/* What lies in /dev_hdd0/game/<dir> now, in KB: a title asks for less free space by that much (inFAMOUS wants 1.33 GB
+ * free without it, also when everything is installed). 110 files there: a millisecond, once at the start. */
+static u64 tree_bytes(const char* path, int depth)
+{
+    u64 sum = 0;
+    char p[CELL_GAME_PATH_MAX + 264];
+    if (depth > 8) return 0;
+#ifdef _WIN32
+    WIN32_FIND_DATAA f;
+    snprintf(p, sizeof p, "%s/*", path);
+    HANDLE h = FindFirstFileA(p, &f);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!strcmp(f.cFileName, ".") || !strcmp(f.cFileName, "..")) continue;
+        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            snprintf(p, sizeof p, "%s/%s", path, f.cFileName);
+            sum += tree_bytes(p, depth + 1);
+        } else
+            sum += (u64)f.nFileSizeHigh << 32 | f.nFileSizeLow;
+    } while (FindNextFileA(h, &f));
+    FindClose(h);
+#else
+    DIR* d = opendir(path);
+    if (!d) return 0;
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        HOST_STAT_T st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(p, sizeof p, "%s/%s", path, e->d_name);
+        if (HOST_STAT(p, &st) == 0) sum += S_ISDIR(st.st_mode) ? tree_bytes(p, depth + 1) : (u64)st.st_size;
+    }
+    closedir(d);
+#endif
+    return sum;
+}
+static s32 content_size_kb(const char* dir)
+{
+    char p[CELL_GAME_PATH_MAX + 80];
+    if (!*dir || strstr(dir, "..") || strlen(dir) > 64) return 0;
+    snprintf(p, sizeof p, "%s/%s", s_content_path, dir);
+    const u64 kb = (tree_bytes(p, 0) + 1023) / 1024;
+    return kb > INT32_MAX ? INT32_MAX : (s32)kb;
+}
+
 /* cellGameDataCheckCreate2 (NID 0xC9645C41) -- check/prepare game data, invoking the
  * title's funcStat callback (CellGameDataStatCallback) exactly like firmware so the
  * save/boot state machine advances. Struct layout + behavior cross-referenced against
@@ -503,19 +550,21 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
     if (!g_ps3_guest_caller)
         return CELL_GAMEDATA_CBRESULT_OK;
 
-    /* Guest scratch for the 3 callback structs: CBResult(0x18)/StatGet(0xBE8)/StatSet(0x0C). */
+    /* Guest scratch for the 3 callback structs: CBResult(0x18)/StatGet(0x1448)/StatSet(0x0C). */
     uint32_t cb  = GAMEDATA_CB_BASE;
     uint32_t get = cb + 0x20;
-    uint32_t set = get + 0xC00;
+    uint32_t set = get + 0x1480;
     memset(vm_base + cb, 0, (set + 0x20) - cb);
 
     /* CellGameDataStatGet (offsets per SDK, RPCS3-verified). */
+    content_root();                                        /* (the free space of the drive it lies on) */
     vm_write32(get + 0x000, (u32)content_free_kb());
     vm_write32(get + 0x004, is_new_data);                            /* isNewData = 0 (data exists) */
     snprintf((char*)(vm_base + get + 0x008), 96, "/dev_hdd0/game/%s", dir);          /* contentInfoPath */
     snprintf((char*)(vm_base + get + 0x427), 96, "/dev_hdd0/game/%s/USRDIR", dir);   /* gameDataPath */
-    vm_write32(get + 0xB9C, 0xFFFFFFFFu);                  /* sizeKB = NOTCALC (-1) */
-    vm_write32(get + 0xBA0, 0);                            /* sysSizeKB */
+    const s32 size_kb = content_size_kb(dir);
+    vm_write32(get + 0x13FC, (u32)size_kb);                /* sizeKB, behind getParam (0x860 + 0xB9C) */
+    vm_write32(get + 0x1400, 0);                           /* sysSizeKB */
     /* getParam (CellGameDataSystemFileParam @0x860): title / titleId / dataVersion / attribute. */
     uint32_t gp = get + 0x860;
     snprintf((char*)(vm_base + gp + 0x000), 128, "%s", s_title);
@@ -528,7 +577,8 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
     g_ps3_guest_caller(func_opd, cb, get, set, 0, 0, 0, 0, 0);
 
     s32 result = (s32)vm_read32(cb + 0x000);
-    printf("[cellGame] %s: funcStat returned result=%d\n", tag, result);
+    printf("[cellGame] %s: %d KB installed, %d KB free; funcStat returned result=%d, needs %d KB more\n", tag, size_kb,
+           (s32)vm_read32(get), result, (s32)vm_read32(cb + 0x004));
     return result;
 }
 

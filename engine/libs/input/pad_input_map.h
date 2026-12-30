@@ -115,6 +115,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../include/ps3emu/ps3_title.h"
+#include "../../include/ps3emu/ps3_small_file.h"
+#if !PS3_TITLE_INF2
+#include "inf1_controls.h"
+#endif
+
 /* PS3 controls. 0-15 are the CELL_PAD_CTRL_* bit numbers, so a mask of
  * pressed controls is the cellPad button word in its low 16 bits. */
 enum {
@@ -122,6 +128,7 @@ enum {
     PIM_L2, PIM_R2, PIM_L1, PIM_R1, PIM_TRIANGLE, PIM_CIRCLE, PIM_CROSS, PIM_SQUARE,
     PIM_LS_UP, PIM_LS_DOWN, PIM_LS_LEFT, PIM_LS_RIGHT,
     PIM_RS_UP, PIM_RS_DOWN, PIM_RS_LEFT, PIM_RS_RIGHT,
+    PIM_VIEW,                 /* the port's own, no PS3 button: first person and back (libs/game/pc_fp.c) */
     PIM_N_CONTROLS
 };
 
@@ -181,6 +188,7 @@ static const PimName pim_controls[] = {
     {"triangle", PIM_TRIANGLE}, {"circle", PIM_CIRCLE}, {"cross", PIM_CROSS}, {"square", PIM_SQUARE},
     {"ls_up", PIM_LS_UP}, {"ls_down", PIM_LS_DOWN}, {"ls_left", PIM_LS_LEFT}, {"ls_right", PIM_LS_RIGHT},
     {"rs_up", PIM_RS_UP}, {"rs_down", PIM_RS_DOWN}, {"rs_left", PIM_RS_LEFT}, {"rs_right", PIM_RS_RIGHT},
+    {"view", PIM_VIEW},
     /* aliases */
     {"dpad_up", PIM_UP}, {"dpad_down", PIM_DOWN}, {"dpad_left", PIM_LEFT}, {"dpad_right", PIM_RIGHT},
     {"left_stick_up", PIM_LS_UP}, {"left_stick_down", PIM_LS_DOWN},
@@ -323,17 +331,23 @@ static void pim_key_set(uint32_t m[4], unsigned vk) { m[(vk >> 5) & 3] |= 1u << 
  *            Purchase Powers, Switch Powers), also the arrow keys (menus);
  *            wheel up = up (Precision Mode)
  *   START    Esc              SELECT  M, Tab (World Map)
+ *   (view)   T                First person and back: the port's own
  *   Esc is the game's pause menu, like on any PC game; Enter is free to
  *   bind (it was START before layout 2). The port's own menu is F2.
  *
  * A controller is bound by POSITION (SDL's a/b/x/y = bottom/right/left/top on
  * every pad; the runtime asks SDL for positions on Nintendo pads too), so its
  * layout is the DualShock's on any pad; the touchpad click of a DualShock
- * 4/DualSense is SELECT (World Map), as in PS4 remasters. */
+ * 4/DualSense is SELECT (World Map), as in PS4 remasters.
+ *
+ * A build for the first game has that game's keys and mouse buttons: inf1_controls.h, with its own table and reasons. */
 static void pim_defaults(PadInputMap* m)
 {
     memset(m, 0, sizeof *m);
     static const struct { int ctl; unsigned char vk; } keys[] = {
+#if !PS3_TITLE_INF2
+        INF1_KEYS
+#else
         {PIM_LS_UP, 0x0D}, {PIM_LS_LEFT, 0x00}, {PIM_LS_DOWN, 0x01}, {PIM_LS_RIGHT, 0x02},   /* WASD */
         {PIM_RS_UP, 0x22}, {PIM_RS_LEFT, 0x26}, {PIM_RS_DOWN, 0x28}, {PIM_RS_RIGHT, 0x25},   /* IJKL */
         {PIM_CROSS, 0x31},                              /* Space */
@@ -350,14 +364,21 @@ static void pim_defaults(PadInputMap* m)
         {PIM_UP, 0x7E}, {PIM_DOWN, 0x7D}, {PIM_LEFT, 0x7B}, {PIM_RIGHT, 0x7C},   /* arrows */
         {PIM_START, 0x35},                              /* Escape */
         {PIM_SELECT, 0x2E}, {PIM_SELECT, 0x30},         /* M, Tab */
+        {PIM_VIEW, 0x11},                               /* T; on a controller a tap of R3, until the player gives it a button */
+#endif
     };
     for (int i = 0; i < PIM_COUNT(keys); i++) pim_key_set(m->key[keys[i].ctl], keys[i].vk);
+#if !PS3_TITLE_INF2
+    static const struct { int ctl; uint32_t bits; } mouse[] = { INF1_MOUSE };
+    for (int i = 0; i < PIM_COUNT(mouse); i++) m->mouse[mouse[i].ctl] = mouse[i].bits;
+#else
     m->mouse[PIM_R1] = 1;                   /* left: Bolt (with aim) / use */
     m->mouse[PIM_L1] = 2;                   /* right: Aim Mode */
     m->mouse[PIM_R3] = 4;                   /* middle: switch reticule side */
     m->mouse[PIM_R2] = 8;                   /* button 4 (back): Kinetic Pulse */
     m->mouse[PIM_L2] = 16;                  /* button 5 (forward): Drain */
     m->mouse[PIM_UP] = PIM_MOUSE_WHEEL_UP;  /* wheel up: Precision Mode */
+#endif
     static const struct { int ctl; int in; } pad[] = {
         {PIM_SELECT, 4}, {PIM_SELECT, 20},              /* back (Share/View/-), touchpad */
         {PIM_L3, 7}, {PIM_R3, 8}, {PIM_START, 6},
@@ -703,12 +724,13 @@ static inline int pim_migrate_layout(PadInputMap* m)
 }
 
 /* Defaults, then the file at `path` on top. Returns 1 if the file was read,
- * 0 if it could not be opened (the defaults stand). */
+ * 0 if there is none, -1 if it is there and cannot be opened (the defaults stand). */
 static int pim_load_file(PadInputMap* m, const char* path, FILE* err)
 {
     pim_defaults(m);
-    FILE* f = fopen(path, "rb");
-    if (!f) return 0;
+    int held;
+    FILE* f = ps3_small_open(path, &held);
+    if (!f) return held ? -1 : 0;
     size_t cap = 4096, n = 0;
     char* text = (char*)malloc(cap);
     if (!text) { fclose(f); return 0; }
@@ -747,6 +769,7 @@ static const int pim_write_order[PIM_N_CONTROLS] = {
     PIM_CROSS, PIM_CIRCLE, PIM_SQUARE, PIM_TRIANGLE, PIM_L1, PIM_R1, PIM_L2, PIM_R2,
     PIM_L3, PIM_R3, PIM_START, PIM_SELECT, PIM_UP, PIM_DOWN, PIM_LEFT, PIM_RIGHT,
     PIM_LS_UP, PIM_LS_DOWN, PIM_LS_LEFT, PIM_LS_RIGHT, PIM_RS_UP, PIM_RS_DOWN, PIM_RS_LEFT, PIM_RS_RIGHT,
+    PIM_VIEW,
 };
 
 /* The file's name of a PS3 control ("cross", "ls_up"). */
@@ -1017,17 +1040,9 @@ static char* pim_render(const PadInputMap* m, const char* old)
 #ifdef _WIN32
 #include <direct.h>
 #define PIM_MKDIR(d) _mkdir(d)
-/* The temporary file over the old one in one step (MoveFileEx; declared here
- * so this header needs no <windows.h>; the same prototype as winbase.h's). */
-#ifdef __cplusplus
-extern "C"
-#endif
-__declspec(dllimport) int __stdcall MoveFileExA(const char* existing, const char* replacement, unsigned long flags);
-#define PIM_REPLACE(tmp, path) (MoveFileExA((tmp), (path), 0x1u /* REPLACE_EXISTING */ | 0x8u /* WRITE_THROUGH */) != 0)
 #else
 #include <sys/stat.h>
 #define PIM_MKDIR(d) mkdir(d, 0755)
-#define PIM_REPLACE(tmp, path) (rename((tmp), (path)) == 0)
 #endif
 
 /* Write map `m` to `path` (a temporary file next to it, then moved over it in
@@ -1037,7 +1052,9 @@ static int pim_save_file(const PadInputMap* m, const char* path)
 {
     char* old = NULL;
     int whole = 1;                            /* the old file read to its end */
-    { FILE* f = fopen(path, "rb");
+    { int held;
+      FILE* f = ps3_small_open(path, &held);
+      if (held) whole = 0;
       if (f) {
           size_t cap = 4096, n = 0;
           old = (char*)malloc(cap);
@@ -1055,7 +1072,7 @@ static int pim_save_file(const PadInputMap* m, const char* path)
           else old[n] = 0;
           fclose(f);
       } }
-    if (!whole) { free(old); return 0; }      /* over 1 MB, or no memory: never write half of it back */
+    if (!whole) { free(old); return 0; }      /* over 1 MB, held by another program, or no memory: never write half of it back */
     char* text = pim_render(m, old);
     free(old);
     if (!text) return 0;
@@ -1069,10 +1086,8 @@ static int pim_save_file(const PadInputMap* m, const char* path)
     int ok = 0;
     if (f) {
         const size_t n = strlen(text);
-        ok = fwrite(text, 1, n, f) == n;
-        ok = (fclose(f) == 0) && ok;
-        ok = ok && PIM_REPLACE(tmp, path);
-        if (!ok) remove(tmp);
+        fwrite(text, 1, n, f);                /* (cut short: ferror) */
+        ok = ps3_small_done(f, tmp, path, 10);
     }
     free(text);
     return ok;

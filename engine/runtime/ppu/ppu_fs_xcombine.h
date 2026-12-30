@@ -27,6 +27,7 @@
 #pragma once
 #include "ppu_fs_xmerge.h"
 #include <functional>
+#include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
 

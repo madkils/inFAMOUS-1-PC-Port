@@ -19,10 +19,15 @@
  * copy (RtlLookupFunctionEntry / RtlVirtualUnwind), with every thread running.
  *
  *   PS3RECOMP_HITCHCATCH_MS=start,keep   thresholds in ms (default 40,80)
+ *   PS3RECOMP_HITCHCATCH_SMALL=start,keep,gap_s,max   (#171) the small class (default 20,25,3,60; 0 = off): one
+ *                                        frame at most every gap_s seconds is sampled from 20 ms and kept from
+ *                                        25 ms (its HITCH line ends in "small"), at most max a session
  *   PS3RECOMP_HITCHCATCH_MAX=<n>         hitches written per session (default 200)
  *   PS3RECOMP_HITCHCATCH_MB=<n>          sample buffer, MB (default 16 = ~6 s of 1 ms samples)
  *   PS3RECOMP_HITCHCATCH_PERIOD_US=<n>   sampling period (default 1000)
  *   PS3RECOMP_HITCHCATCH_DEPTH=<n>       frames per stack (default 24, max 32)
+ *   PS3RECOMP_HITCHCATCH_ONLY=<a,b>      only the threads of these names (main,present,rsx_exec), and the watchdog is never
+ *                                        kept waiting: a pass is ~20 times shorter, so a slow frame is seen from its start
  *   PS3RECOMP_HITCHCATCH_FILE=<path>     the output file (default: hitches.tsv beside the play log)
  *
  * Every function is a no-op when the catcher is off and away from Windows. */

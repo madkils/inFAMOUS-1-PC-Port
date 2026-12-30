@@ -1,18 +1,20 @@
 /* ---- [update] F2 > Update: a newer version of the port ---------------------
- * Included by vk_overlay.cpp. tools/play.ps1 (tools/update_check.ps1) asks
- * GitHub in the background while the game starts and writes the answer into
+ * Included by vk_overlay.cpp. The start script (tools/start_game.ps1,
+ * tools/start_linux.py; it runs tools/update_check.ps1 or .py) asks GitHub
+ * in the background while the game starts and writes the answer into
  * PS3_UPDATE_DIR/status.txt (vk_overlay_update_status.h). A thread here waits
  * for that file and reads it again whenever it changes (one stat every 2 s,
  * never on the render thread); the first "available" puts a notice up. The
  * page shows the installed and the new version and the release notes; its
  * buttons end the game with PS3_EXIT_UPDATE (cellSysutil.c
- * ps3_host_set_update / ps3_host_update_now), after which play.ps1 runs
- * Setup.exe --update: the saves, settings, mods and controls are kept, and
- * Setup offers Play when it is done. "Check now" writes
- * PS3_UPDATE_DIR/check-now (play.ps1 asks GitHub again). The checkbox is
- * PS3_UPDATE_CHECK in the settings file (play.ps1 reads it: 0 = it never asks
- * by itself). Without PS3_UPDATE_DIR (a git clone, RecompLauncher, a test:
- * PS3_UPDATE_BY says which) the page says how this copy is updated. */
+ * ps3_host_set_update / ps3_host_update_now), after which the start script
+ * runs tools/update_port.ps1 or .py in its window: saves, settings and
+ * controls are kept. "Check now" writes PS3_UPDATE_DIR/check-now (the start
+ * script asks GitHub again). The checkbox is PS3_UPDATE_CHECK in the settings
+ * file (the start script reads it: 0 = it never asks by itself). Without
+ * PS3_UPDATE_DIR (PS3_UPDATE_BY: git, recomplauncher, none = no
+ * port-version.txt; or no start script) the page says how this copy is
+ * updated. */
 #include "vk_overlay_update_status.h"
 #include <chrono>
 
@@ -73,7 +75,7 @@ static void upd_watch(void)
             }
             UpdateStatus st;
             update_status_parse(text.data(), text.size(), &st);
-            if (st.state[0]) {   /* a whole file: play.ps1 puts it in place in one move */
+            if (st.state[0]) {   /* a whole file: it is put in place in one move */
                 have = true;
                 seen = sig;
                 {
@@ -88,7 +90,7 @@ static void upd_watch(void)
                 if (!noticed && !strcmp(st.state, "available")) {
                     noticed = true;
                     char b[160];
-                    snprintf(b, sizeof b, "Update available: %s  -  F2 > Update", st.latest[0] ? st.latest : "a new version");
+                    snprintf(b, sizeof b, "Update available: %s  -  F2 > Updates and About", st.latest[0] ? st.latest : "a new version");
                     notice_for(b, 12.0);
                 }
             }
@@ -117,8 +119,8 @@ static void update_confirm(void)
                                                                 ImGuiWindowFlags_NoSavedSettings)) {
         s_upd_ask = 0; s_upd_cancel = false; return;
     }
-    ImGui::TextUnformatted("The game closes and Setup updates it, in its own window.");
-    ImGui::TextUnformatted("Progress since your last save is lost. Your saves, settings and mods are kept.");
+    ImGui::TextUnformatted("The game closes. The new version is downloaded and built in its own window.");
+    ImGui::TextUnformatted("Progress since your last save is lost. Your saves and settings are kept.");
     ImGui::Spacing();
     const bool go = ImGui::Button("Quit and update");
     ImGui::SameLine();

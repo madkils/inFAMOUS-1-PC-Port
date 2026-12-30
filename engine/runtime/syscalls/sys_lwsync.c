@@ -13,12 +13,24 @@
  *
  * One lock covers every object of both kinds, so moving a waiter between a
  * condition's queue and a mutex's is atomic. Each sleeping thread waits on its
- * own condition variable and is woken by whoever dequeues it, with the result
- * it is to return already set.
+ * own word and is woken by whoever dequeues it, with the result it is to
+ * return already set.
+ *
+ * PS3_PC_SYNC=1 (not set or 0 = as before; off until it has been played for hours):
+ *  - Windows is called after the lock is free, and only for a thread that is
+ *    really asleep. (Before: under the lock, and the woken thread wanted that
+ *    same lock at once, only to read its own result.)
+ *  - A signal nobody waits for takes no lock (ps3_lwcond_idle).
+ *  - With processors to spare a thread that wants a mutex looks for a few
+ *    microseconds before it sleeps: PS3_PC_SYNC_SPIN_US, 0 where cores are
+ *    scarce.
+ * Who is next, the results and the time limits are the same.
  */
 #include "lv2_syscall_table.h"
+#include "../../include/ps3emu/ps3_syncstats.h"
 #include "../../include/ps3emu/error_codes.h"
 #include "../platform/win32_compat.h"
+#include "../platform/host_place.h"
 #include <limits.h>
 #include <string.h>
 #include <stdio.h>    /* LWCOND_TRACE */
@@ -32,18 +44,22 @@ int32_t ppu_thread_priority_of(uint64_t tid);   /* sys_ppu_thread.c */
 
 #define SYNC_FIFO     1
 #define SYNC_PRIORITY 2
-#define SYNC_RETRY    3
+#define SYNC_INHERIT  3   /* taken as "priority": the console refuses it for a light mutex */
+#define SYNC_RETRY    4
 
+enum { UP = 0, WOKEN = 1, ASLEEP = 2 };
 typedef struct waiter {
     struct waiter*     next;
     uint64_t           tid;
     uint64_t           order;
     int32_t            ret;
-    int                woken;
-    CONDITION_VARIABLE cv;
+    volatile LONG      woken;      /* ASLEEP: whoever sets WOKEN has to call Windows */
+    struct lwmutex_s*  in_mtx;     /* a condition's waiter is counted in both */
+    struct lwcond_s*   in_cnd;     /* until it is let go */
+    CONDITION_VARIABLE cv;         /* PS3_PC_SYNC=0 */
 } waiter;
 
-typedef struct {
+typedef struct lwmutex_s {
     int      in_use;
     uint32_t id;
     uint32_t protocol;
@@ -52,7 +68,7 @@ typedef struct {
     waiter*  sq;
 } lwmutex;
 
-typedef struct {
+typedef struct lwcond_s {
     int      in_use;
     uint32_t id;
     uint32_t protocol;
@@ -88,18 +104,19 @@ static lwcond* find_cnd(uint32_t id)
     return c->in_use && c->id == id ? c : NULL;
 }
 
+/* (the head of a queue is also looked at without the lock: ps3_lwcond_idle) */
 static void enqueue(waiter** q, waiter* w)
 {
     w->order = ++s_order;
     w->next = NULL;
     while (*q) q = &(*q)->next;
-    *q = w;
+    __atomic_store_n(q, w, __ATOMIC_RELEASE);
 }
 
 static int unqueue(waiter** q, waiter* w)
 {
     for (; *q; q = &(*q)->next)
-        if (*q == w) { *q = w->next; w->next = NULL; return 1; }
+        if (*q == w) { __atomic_store_n(q, w->next, __ATOMIC_RELEASE); w->next = NULL; return 1; }
     return 0;
 }
 
@@ -120,10 +137,45 @@ static waiter* schedule(waiter** q, uint32_t protocol)
     return best;
 }
 
-static void awake(waiter* w)
+static int s_pc = 1;                  /* PS3_PC_SYNC */
+static uint64_t s_spin_ticks;         /* of QueryPerformanceCounter */
+
+#ifndef LWSYNC_HERE
+#define LWSYNC_HERE() ((void)0)       /* a test stops threads here for a while */
+#endif
+
+/* A condition's waiter leaves the counts a destroy waits for. */
+static void uncount(waiter* w)
 {
-    w->woken = 1;
-    WakeConditionVariable(&w->cv);
+    if (!w->in_mtx) return;
+    if (--w->in_mtx->lwcond_waiters == INT_MIN) WakeAllConditionVariable(&s_destroy_cv);
+    if (--w->in_cnd->lwmutex_waiters == INT_MIN) WakeAllConditionVariable(&s_destroy_cv);
+    w->in_mtx = NULL;
+}
+
+/* The lock is held, w->ret is set. From WOKEN on the thread may be gone, and
+ * *w with it (it lies on its stack): the result is only an address to call
+ * Windows with once the lock is free, NULL = nobody sleeps there. */
+static PVOID awake(waiter* w)
+{
+    uncount(w);
+    if (PS3_SYNC_ON()) ps3_sync_woke((uint32_t)w->tid);
+    if (!s_pc) {
+        w->woken = WOKEN;
+        WakeConditionVariable(&w->cv);
+        return NULL;
+    }
+    PVOID const bell = (PVOID)&w->woken;
+    return __atomic_exchange_n(&w->woken, WOKEN, __ATOMIC_ACQ_REL) == ASLEEP ? bell : NULL;
+}
+
+/* Windows never looks at the address, it only compares it. If another sleeper
+ * has it by now, that one looks at its word and goes on sleeping. */
+static void unlock_and_ring(PVOID bell)
+{
+    ReleaseSRWLockExclusive(&s_lock);
+    LWSYNC_HERE();
+    if (bell) WakeByAddressSingle(bell);
 }
 
 /* Sleep until woken, or until `timeout_us` passes (0 = forever). On a timeout
@@ -145,6 +197,70 @@ static int sleep_on(waiter* w, uint64_t timeout_us)
         SleepConditionVariableSRW(&w->cv, &s_lock, (DWORD)(ms ? ms : 1), 0);
     }
     return 1;
+}
+
+/* The same without the lock. 0 = the time is over: the caller takes the lock
+ * and sees whether somebody was faster. */
+static int sleep_free(waiter* w, uint64_t timeout_us, int look)
+{
+    LARGE_INTEGER f, t0, t;
+    LONG up = UP;
+    if (look && s_spin_ticks) {
+        QueryPerformanceCounter(&t0);
+        do {
+            for (int i = 0; i < 8; i++) {
+                if (__atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) == WOKEN) return 1;
+                YieldProcessor();
+            }
+            QueryPerformanceCounter(&t);
+        } while ((uint64_t)(t.QuadPart - t0.QuadPart) < s_spin_ticks);
+    }
+    LWSYNC_HERE();
+    if (!__atomic_compare_exchange_n(&w->woken, &up, ASLEEP, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+    LWSYNC_HERE();
+    if (timeout_us) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); }
+    for (;;) {
+        LONG asleep = ASLEEP;
+        DWORD ms = INFINITE;
+        if (timeout_us) {
+            QueryPerformanceCounter(&t);
+            const uint64_t el = (uint64_t)(t.QuadPart - t0.QuadPart) * 1000000ull / (uint64_t)f.QuadPart;
+            if (el >= timeout_us) return 0;
+            const uint64_t left = (timeout_us - el + 999) / 1000;
+            ms = left >= INFINITE ? INFINITE - 1 : (DWORD)left;
+        }
+        WaitOnAddress(&w->woken, &asleep, sizeof asleep, ms);
+        if (__atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) == WOKEN) return 1;
+    }
+}
+
+/* The lock is held and *w queued in *q: sleep. The lock is free afterwards.
+ * mq: w waits for a condition, and a signal moves it on to this mutex's queue.
+ * bell: somebody this call has let go. */
+static int32_t wait_queued(waiter* w, uint64_t timeout_us, waiter** q, waiter** mq, PVOID bell)
+{
+    if (!s_pc) {
+        if (!sleep_on(w, timeout_us)) {
+            if (unqueue(q, w) || (mq && unqueue(mq, w))) w->ret = (int32_t)CELL_ETIMEDOUT;
+            uncount(w);
+        }
+        ReleaseSRWLockExclusive(&s_lock);
+        return w->ret;
+    }
+    for (;;) {
+        unlock_and_ring(bell);
+        if (sleep_free(w, timeout_us, !mq)) return w->ret;       /* (a mutex is soon free, a condition may take for ever) */
+        LWSYNC_HERE();
+        AcquireSRWLockExclusive(&s_lock);
+        const int over = w->woken != WOKEN && unqueue(q, w);
+        if (over) { w->ret = (int32_t)CELL_ETIMEDOUT; uncount(w); }
+        if (over || w->woken == WOKEN) { ReleaseSRWLockExclusive(&s_lock); return w->ret; }
+        /* Signalled in time, only the mutex is not free yet: it gets the mutex. (Before, the signal was lost here, and the
+         * mutex's count of waiters stayed one too high for good: every later unlock went through the system.) */
+        w->woken = UP;
+        timeout_us = 0;
+        bell = NULL;
+    }
 }
 
 static void waiter_init(waiter* w, ppu_context* ctx)
@@ -183,7 +299,7 @@ static waiter* mtx_reown(lwmutex* m, int unlock2)
 static int64_t sys_lwmutex_create(ppu_context* ctx)
 {
     const uint32_t out = LV2_ARG_PTR(ctx, 0), protocol = LV2_ARG_U32(ctx, 1);
-    if (protocol != SYNC_FIFO && protocol != SYNC_RETRY && protocol != SYNC_PRIORITY)
+    if (protocol != SYNC_FIFO && protocol != SYNC_RETRY && protocol != SYNC_PRIORITY && protocol != SYNC_INHERIT)
         return (int32_t)CELL_EINVAL;
     AcquireSRWLockExclusive(&s_lock);
     for (int i = 0; i < LW_MAX; i++) {
@@ -193,7 +309,7 @@ static int64_t sys_lwmutex_create(ppu_context* ctx)
         memset(m, 0, sizeof *m);
         m->in_use = 1;
         m->id = 0x95000000u | (n & 0xFFFF);
-        m->protocol = protocol;
+        m->protocol = protocol == SYNC_INHERIT ? SYNC_PRIORITY : protocol;
         PS3_LIM_COUNT(s_lim_lwm, s_mtx, LW_MAX, in_use);
         ReleaseSRWLockExclusive(&s_lock);
         wr32(out, m->id);
@@ -239,10 +355,7 @@ static int64_t sys_lwmutex_lock(ppu_context* ctx)
         ReleaseSRWLockExclusive(&s_lock);
         return (s & 1) ? CELL_OK : (int32_t)CELL_EBUSY;
     }
-    if (!sleep_on(&w, timeout) && unqueue(&m->sq, &w))
-        w.ret = (int32_t)CELL_ETIMEDOUT;
-    ReleaseSRWLockExclusive(&s_lock);
-    return w.ret;
+    return wait_queued(&w, timeout, &m->sq, NULL, NULL);
 }
 
 /* _sys_lwmutex_trylock(id): only an ordinary unlock's signal is taken. */
@@ -264,11 +377,12 @@ static int64_t lwmutex_unlock(ppu_context* ctx, int unlock2)
     lwmutex* m = find_mtx(LV2_ARG_U32(ctx, 0));
     if (!m) { ReleaseSRWLockExclusive(&s_lock); return (int32_t)CELL_ESRCH; }
     waiter* w = mtx_reown(m, unlock2);
+    PVOID bell = NULL;
     if (w) {
         if (unlock2) w->ret = (int32_t)CELL_EBUSY;
-        awake(w);
+        bell = awake(w);
     }
-    ReleaseSRWLockExclusive(&s_lock);
+    unlock_and_ring(bell);
     return CELL_OK;
 }
 
@@ -323,6 +437,18 @@ static int64_t sys_lwcond_destroy(ppu_context* ctx)
     }
 }
 
+/* Does this condition exist, and does nobody wait for it? Without the lock.
+ * A thread that waits is queued before it gives its mutex
+ * back (sys_lwcond_queue_wait, under the lock), and whoever has the mutex
+ * after it got it through that same lock: a caller that holds the mutex
+ * cannot miss it. Without the mutex the two happen at the same time, and
+ * "nobody yet" is a right answer on the console, too. */
+int ps3_lwcond_idle(uint32_t id)
+{
+    const lwcond* const c = find_cnd(id);
+    return s_pc && c && !__atomic_load_n(&c->sq, __ATOMIC_ACQUIRE);
+}
+
 /* _sys_lwcond_signal(id, lwmutex_id, u64 ppu_thread_id, u32 mode)
  *   mode 1: the caller holds the mutex -- the woken thread moves to the
  *           mutex's queue and wakes when it is unlocked;
@@ -332,11 +458,12 @@ static int64_t sys_lwcond_destroy(ppu_context* ctx)
  * ppu_thread_id ~0 picks by protocol; otherwise that thread, if waiting.
  * Nobody to wake: mode 1 EPERM, mode 2 OK, mode 3 ENOENT (a named thread
  * not waiting: EPERM). */
-static int64_t sys_lwcond_signal(ppu_context* ctx)
+static int64_t lwcond_signal(uint32_t id, uint32_t mid, uint32_t tid, uint32_t mode, uint64_t by)
 {
-    const uint32_t id = LV2_ARG_U32(ctx, 0), mid = LV2_ARG_U32(ctx, 1);
-    const uint32_t tid = (uint32_t)LV2_ARG_U64(ctx, 2), mode = LV2_ARG_U32(ctx, 3);
+    PVOID bell = NULL;
     if (mode < 1 || mode > 3) return (int32_t)CELL_EINVAL;
+    if (tid == 0xFFFFFFFFu && ps3_lwcond_idle(id) && (mode == 2 || find_mtx(mid)) && !lwc_trace_on())
+        return mode == 3 ? (int32_t)CELL_ENOENT : mode == 2 ? CELL_OK : (int32_t)CELL_EPERM;
     AcquireSRWLockExclusive(&s_lock);
     lwcond* c = find_cnd(id);
     lwmutex* m = mode != 2 ? find_mtx(mid) : NULL;
@@ -354,7 +481,7 @@ static int64_t sys_lwcond_signal(ppu_context* ctx)
     }
     if (lwc_trace_on() && lwc_is_traced(id))
         fprintf(stderr, "[lwc] signal cond=%u mtx=%u mode=%u by tid=%llu -> %s%llu\n", id, mid, mode,
-                (unsigned long long)ctx->thread_id, w ? "woke tid=" : "NO WAITER ",
+                (unsigned long long)by, w ? "woke tid=" : "NO WAITER ",
                 w ? (unsigned long long)w->tid : 0ull);
     if (!w) {
         ReleaseSRWLockExclusive(&s_lock);
@@ -363,18 +490,32 @@ static int64_t sys_lwcond_signal(ppu_context* ctx)
     }
     if (mode == 2) {
         w->ret = (int32_t)CELL_EBUSY;
-        awake(w);
+        bell = awake(w);
     } else if (mode == 3 && m->sq) {
         enqueue(&m->sq, w);                 /* behind the mutex's sleepers */
         waiter* w2 = mtx_reown(m, 0);
-        if (w2) awake(w2);
+        if (w2) bell = awake(w2);
     } else if (mode == 1) {
         enqueue(&m->sq, w);
     } else {
-        awake(w);
+        bell = awake(w);
     }
-    ReleaseSRWLockExclusive(&s_lock);
+    unlock_and_ring(bell);
     return CELL_OK;
+}
+
+static int64_t sys_lwcond_signal(ppu_context* ctx)
+{
+    return lwcond_signal(LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 1), (uint32_t)LV2_ARG_U64(ctx, 2), LV2_ARG_U32(ctx, 3), ctx->thread_id);
+}
+
+/* For pc_lwmutex.c. The caller holds the mutex: the next waiter moves to the mutex's queue.
+ * 1 = done, 0 = nobody there, -1 = ask the console's library */
+int ps3_lwcond_signal_held(uint32_t id, uint32_t mid, uint32_t by)
+{
+    if (!s_pc) return -1;
+    const int32_t r = (int32_t)lwcond_signal(id, mid, 0xFFFFFFFFu, 1, by);
+    return r == CELL_OK ? 1 : r == (int32_t)CELL_EPERM ? 0 : -1;
 }
 
 /* _sys_lwcond_signal_all(id, lwmutex_id, u32 mode): as signal, for every
@@ -383,19 +524,26 @@ static int64_t sys_lwcond_signal_all(ppu_context* ctx)
 {
     const uint32_t id = LV2_ARG_U32(ctx, 0), mid = LV2_ARG_U32(ctx, 1), mode = LV2_ARG_U32(ctx, 2);
     if (mode < 1 || mode > 2) return (int32_t)CELL_EINVAL;
+    if (ps3_lwcond_idle(id) && (mode == 2 || find_mtx(mid)) && !lwc_trace_on()) return 0;
     AcquireSRWLockExclusive(&s_lock);
     lwcond* c = find_cnd(id);
     lwmutex* m = mode == 1 ? find_mtx(mid) : NULL;
     if (!c || (mode == 1 && !m)) { ReleaseSRWLockExclusive(&s_lock); return (int32_t)CELL_ESRCH; }
     int32_t n = 0;
+    PVOID bells[32];
+    int nbells = 0;
     for (waiter* w; (w = schedule(&c->sq, c->protocol)); n++) {
-        if (mode == 2) { w->ret = (int32_t)CELL_EBUSY; awake(w); }
-        else enqueue(&m->sq, w);
+        if (mode == 1) { enqueue(&m->sq, w); continue; }
+        w->ret = (int32_t)CELL_EBUSY;
+        PVOID const bell = awake(w);
+        if (bell && nbells < 32) bells[nbells++] = bell;
+        else if (bell) WakeByAddressSingle(bell);
     }
     if (lwc_trace_on() && lwc_is_traced(id))
         fprintf(stderr, "[lwc] signal_all cond=%u mode=%u by tid=%llu -> %d woken\n",
                 id, mode, (unsigned long long)ctx->thread_id, n);
     ReleaseSRWLockExclusive(&s_lock);
+    for (int i = 0; i < nbells; i++) WakeByAddressSingle(bells[i]);
     return mode == 1 ? n : CELL_OK;
 }
 
@@ -446,24 +594,33 @@ static int64_t sys_lwcond_queue_wait(ppu_context* ctx)
         fprintf(stderr, "[lwc] wait cond=%u mtx=%u tid=%llu timeout=%llu (mtx sleepers=%s) t=%.3f\n",
                 id, mid, (unsigned long long)w.tid, (unsigned long long)timeout, m->sq ? "yes" : "no",
                 (double)ts.tv_sec + ts.tv_nsec / 1e9); }
+    PVOID bell = NULL;
     m->lwcond_waiters++;
     c->lwmutex_waiters++;
+    w.in_mtx = m; w.in_cnd = c;
     enqueue(&c->sq, &w);
     if (!m->sq) m->signaled |= 1;
-    else { waiter* w2 = mtx_reown(m, 0); if (w2) awake(w2); }
+    else { waiter* w2 = mtx_reown(m, 0); if (w2) bell = awake(w2); }
+    const int32_t r = wait_queued(&w, timeout, &c->sq, &m->sq, bell);
+    if (traced) fprintf(stderr, "[lwc] woke cond=%u tid=%llu ret=%d\n", id, (unsigned long long)w.tid, r);
+    return r;
+}
 
-    if (!sleep_on(&w, timeout) && (unqueue(&c->sq, &w) || unqueue(&m->sq, &w)))
-        w.ret = (int32_t)CELL_ETIMEDOUT;
-    if (traced) fprintf(stderr, "[lwc] woke cond=%u tid=%llu ret=%d\n", id, (unsigned long long)w.tid, w.ret);
+int ps3_pc_sync_on(void) { return s_pc; }
 
-    if (--m->lwcond_waiters == INT_MIN) WakeAllConditionVariable(&s_destroy_cv);
-    if (--c->lwmutex_waiters == INT_MIN) WakeAllConditionVariable(&s_destroy_cv);
-    ReleaseSRWLockExclusive(&s_lock);
-    return w.ret;
+void ps3_lwsync_switches(int spare_cores)
+{
+    const char *on = getenv("PS3_PC_SYNC"), *us = getenv("PS3_PC_SYNC_SPIN_US");
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    s_pc = on && *on && *on != '0';
+    const int spin = us && *us ? atoi(us) : spare_cores ? 6 : 0;
+    s_spin_ticks = s_pc && spin > 0 ? (uint64_t)(spin < 200 ? spin : 200) * (uint64_t)f.QuadPart / 1000000u : 0;
 }
 
 void sys_lwsync_register(lv2_syscall_table* tbl)
 {
+    ps3_lwsync_switches(!ps3_host_core_scarce());
     lv2_syscall_register(tbl, 95,  sys_lwmutex_create);
     lv2_syscall_register(tbl, 96,  sys_lwmutex_destroy);
     lv2_syscall_register(tbl, 97,  sys_lwmutex_lock);

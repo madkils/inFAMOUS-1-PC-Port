@@ -16,10 +16,13 @@
  *
  * Compiled as C++ (matches the lifted output). Game-agnostic.
  */
+#include "ps3emu/ps3_host_exit.h"   /* ps3_host_end */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
+#include "../../include/ps3emu/ps3_problems.h"
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
+#include "ps3emu/ps3_slowframe.h"   /* (freeze-events) PS3_SLOWFRAME */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
 #include <stdio.h>
@@ -360,6 +363,27 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
     { static std::atomic<int> _ns=-1; if(_ns<0)_ns=getenv("FLOW_NOSPILL")?1:0;
       if(!_ns) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]); }
 
+    /* sys_prx_exitspawn_with_level: the first thing the guest's exit() calls,
+     * so the game's main() has returned and its own shutdown is complete (a
+     * quit from the menu; sys_event.c's queue destroy used to stop it half-way).
+     * What exit() would do next is of no use here: the static destructors over
+     * memory the shutdown has given back, which call NULL pointers without end
+     * and never reach sys_process_exit. The process ends now, a save that is
+     * being written first (ps3_host_end). */
+    if (nid == 0xA2C7BA64u) {
+        printf("[exit] the game has ended by itself\n");
+        /* From where: after main() it is one or two callers, an error of the game's comes from deep inside */
+        fprintf(stderr, "[exit] exit() on thread %u, called from %08X", (unsigned)ctx->thread_id, (uint32_t)ctx->lr);
+        for (uint32_t sp = vm_read32((uint32_t)ctx->gpr[1] + 4u), n = 0; sp > 0x10000u && !(sp & 15u) && n < 14u; n++) {
+            fprintf(stderr, " %08X", vm_read32(sp + 0x14u));
+            const uint32_t up = vm_read32(sp + 4u);
+            if (up <= sp) break;
+            sp = up;
+        }
+        fprintf(stderr, "\n");
+        ps3_host_end(0);
+    }
+
     /* A loaded firmware module (runtime/prx) that exports this NID serves it,
      * as the PS3 loader's linkage would: call the lifted module through its
      * OPD, with its own TOC. The caller's TOC is restored on the way out
@@ -391,7 +415,9 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
             g_last_hle_name = g_ctx[i].name;
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
+            const uint64_t sf0 = ps3_sf_main() ? ps3_sf_tsc() : 0;   /* (freeze-events) PS3_SLOWFRAME */
             g_ctx[i].fn(ctx);
+            if (sf0) ps3_sf_hle(g_ctx[i].name, ps3_sf_tsc() - sf0);
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
@@ -417,6 +443,7 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
         }
         static std::atomic<int> logged = 0;
         if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
+        ps3_problem("game call", "the system function %08X is not known: answered with OK", nid);
         /* cellSaveData call-shape capture: dump r3-r10 + resolve r7/r8 as OPD
          * callbacks (statCallback/fileCallback) to learn the cellSaveDataAutoLoad2
          * protocol so it can be implemented. */
@@ -478,8 +505,10 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
     }
     hle_generic fn = (hle_generic)e->handler;
+    const uint64_t sf0 = ps3_sf_main() ? ps3_sf_tsc() : 0;   /* (freeze-events) PS3_SLOWFRAME */
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+    if (sf0) ps3_sf_hle(e->name, ps3_sf_tsc() - sf0);
     ctx->gpr[3] = r;   /* PPC return value */
     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
@@ -498,14 +527,27 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
  * pending (g_trampoline_fn); draining it here, on the way out, is the same call at the same point,
  * so a PPU_DRAIN_NONE lift leaves the drain out after every call. A lift that keeps its drains
  * finds nothing left to run. */
+extern "C" { extern void (*volatile g_ps3_io_note)(int read_done); }   /* runtime/syscalls/sys_timer.c */
+extern "C" int ppu_pc_locks(uint32_t nid, ppu_context* c);   /* (native/main1) libs/system/pc_lwmutex.c */
+extern "C" {                                                  /* libs/spurs/wws_dispatch.h: SPU jobs without SPURS */
+extern int g_wws_dispatch;
+int  wws_dispatch_import(uint32_t nid, ppu_context* c);
+void wws_dispatch_after(uint32_t nid, uint32_t spurs, uint32_t wid, uint32_t info);
+}
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(0); }   /* (native/main) PS3_IO_WAIT: the file thread moved on */
+    if (ppu_pc_locks(nid, ctx)) return;                      /* a light mutex: no module call, no tick delivery */
+    const uint32_t a3 = (uint32_t)ctx->gpr[3], a4 = (uint32_t)ctx->gpr[4], a5 = (uint32_t)ctx->gpr[5];
+    const int jobs = g_wws_dispatch ? wws_dispatch_import(nid, ctx) : 0;
+    if (jobs == 1) return;                                   /* the game asked for SPUs: the pool runs that workload */
     ps3_hle_call_body(nid, ctx);
     while (g_trampoline_fn) {
         void (*tf)(void*) = g_trampoline_fn;
         g_trampoline_fn = 0;
         tf((void*)ctx);
     }
+    if (jobs) wws_dispatch_after(nid, a3, a4, a5);
 }
 
 /* Populated by the generated registration unit (gen_hle_nids.py). Weak so a

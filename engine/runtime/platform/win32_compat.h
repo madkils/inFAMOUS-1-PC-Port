@@ -990,6 +990,7 @@ BOOL   Thread32Next(HANDLE snapshot, THREADENTRY32* entry);
  * broadcasts: with hashing, a signal could wake a waiter on a different
  * address and leave the intended one asleep, and a spurious return is
  * something every WaitOnAddress caller already re-checks for.
+ * On Linux a 4-byte wait is a futex instead, and there one wake wakes one.
  * -----------------------------------------------------------------------*/
 BOOL   WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms);
 void   WakeByAddressSingle(PVOID address);

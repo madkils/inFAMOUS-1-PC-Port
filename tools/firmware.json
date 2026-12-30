@@ -1,0 +1,27 @@
+{
+  "version": "4.93",
+  "file": "PS3UPDAT.PUP",
+  "bytes": 206197916,
+  "sha256": "158471fd834f8ea8036136b6aab43cd86c7ba73d79ca30e0af3c0fe0001cf365",
+  "urls": [
+    "http://deu01.ps3.update.playstation.net/update/ps3/image/eu/2026_0318_a2b60b6ac1d2e49e230144345616927c/PS3UPDAT.PUP",
+    "http://dus01.ps3.update.playstation.net/update/ps3/image/us/2026_0318_a2b60b6ac1d2e49e230144345616927c/PS3UPDAT.PUP"
+  ],
+  "modules": {
+    "liblv2": "aac69540830b4a6673b93331bf52266f360551a2732adcbb3c7a808daddf09c5",
+    "libsysmodule": "6e4c69756c84a0965206e64fee264c14d0e5ae09e35ec37f6713f519283c3be0",
+    "libsre": "9e7ee6edc99b1d372686cf927b883b18f19ed4d32d1faf35e214cca4ae0737b6"
+  },
+  "updates": {
+    "BCES00220": {
+      "version": "01.02",
+      "file": "EP9000-BCES00220_00-INFAMOUS05261435-A0102-V0100-PE.pkg",
+      "bytes": 8099232,
+      "sha256": "75dfb97cf15307aeffcc66f08720294659bb3cd62a8b3274211910c9bc7d9be5",
+      "program": "071e71c00ff6b6ab5e9a355a64880cc46616eb2c7b2ca417fc66070586ed0be9",
+      "urls": [
+        "http://b0.ww.np.dl.playstation.net/tppkg/np/BCES00220/BCES00220_T1/6bf228639d6e3afc/EP9000-BCES00220_00-INFAMOUS05261435-A0102-V0100-PE.pkg"
+      ]
+    }
+  }
+}

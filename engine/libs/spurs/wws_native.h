@@ -26,27 +26,35 @@ extern "C" {
 struct spu_context;
 
 #define WWS_NATIVE_IMAGE 199          /* the image id the C job-manager API registers under */
-/* The game's WWS policy module ("Wws_Job"): same LS data layout (0xC00..0x1440) in inFamous 2 and inFamous 1,
- * but its code sits at other addresses. wws_pm() finds which one is in guest memory (first call, cached). */
+
+/* Where a title's build of the policy module keeps what the C version needs. The module's local-store tables
+ * (LS 0xC00 .. 0x15AC), the command words and the register setup of a job are the same in every build seen (inFAMOUS and
+ * inFAMOUS 2: 2,674 of 2,912 instruction words equal in order, 104 more differ in a moved branch target only); the code
+ * addresses are not. The default is inFAMOUS 2's; another title sets its own before the first job runs
+ * (port/stubs.cpp, from titles/<id>.json). */
+#define WWS_API_N 9
 typedef struct wws_pm_layout {
-    const char* name;
-    uint32_t pm_ea, pm_size;   /* the image in guest memory (loaded at LS 0xA00) */
-    uint32_t job_ret;          /* the job's return address (the policy module's bisl + 4) */
-    uint32_t exec_cmds;        /* the command list executor (PS3_NATIVE_JOBS_VERIFY reference) */
-    uint32_t sp_word1;         /* r1 word 1 the module leaves for the job */
-    int pm_image;              /* the lifted policy module's image id */
-    uint32_t api[9];           /* LS 0x1360.. table: exec cmds, get buffer, get buffers, alloc tag, free tag,
-                                  load next job, free logical buffer, free logical buffers, audit */
+    uint32_t pm_ea, pm_size;     /* the image in guest memory (copied to LS 0xA00) */
+    int      image;              /* the image id of its translation (PS3_NATIVE_JOBS_VERIFY and the job replay) */
+    uint32_t job_ret;            /* the job's return address: after the module's bisl */
+    uint32_t executor;           /* the command executor: r3 previous slot, r4 slot, r5 list */
+    uint32_t api[WWS_API_N];     /* what the job context's words +0x30 .. +0x50 point at, in the order of WWS_API_* */
+    uint32_t dep_kick_zero;      /* a dependency cell that reaches 0 stores its SPU count even when the count is 0 */
+    uint64_t fnv;                /* FNV-1a (64 bit) of the image's bytes, 0 = not known (wws_dispatch.c wants it) */
 } wws_pm_layout;
-const wws_pm_layout* wws_pm(void);
-#define WWS_PM_EA        (wws_pm()->pm_ea)
-#define WWS_PM_SIZE      (wws_pm()->pm_size)
-#define WWS_JOB_RET_LS   (wws_pm()->job_ret)
+enum { WWS_API_EXEC, WWS_API_BUFFER, WWS_API_BUFFERS, WWS_API_ALLOCTAG, WWS_API_FREETAG, WWS_API_LOADNEXT,
+       WWS_API_FREEBUF, WWS_API_FREEBUFS, WWS_API_AUDIT };
+extern wws_pm_layout g_wws_pm;
+void wws_pm_layout_set(const wws_pm_layout* l);
+
+#define WWS_PM_EA        (g_wws_pm.pm_ea)
+#define WWS_PM_SIZE      (g_wws_pm.pm_size)
+#define WWS_JOB_RET_LS   (g_wws_pm.job_ret)
 
 /* One job, as the claim would have returned it. */
 typedef struct wws_job {
     uint32_t ctrl_ea;      /* the manager (its first 128-byte line is the "control" line) */
-    uint32_t slot;         /* the manager's array 0/1 */
+    uint32_t slot;         /* the manager's array 0..3 */
     uint32_t index;        /* entry index c in that array */
     uint32_t entry_hi;     /* (len << 16) | type */
     uint32_t desc_ea;      /* the descriptor (128-aligned) */
@@ -57,7 +65,7 @@ typedef struct wws_job {
 
 /* What a run left behind for the caller. */
 typedef struct wws_result {
-    int      ok;           /* 1 = the job ran and returned; 0 = refused (see why) */
+    int      ok;           /* 1 = the job ran and returned; 0 = refused, or it stopped half-way (see why; the cells it had named are in dep_ea) */
     int      module;       /* the job module's image id (200..226), 0 if unknown */
     uint32_t n_deps;       /* dependency cells named by ReqDepDec (decremented by the caller) */
     uint32_t dep_ea[4];
@@ -69,7 +77,12 @@ typedef struct wws_worker wws_worker;
 
 wws_worker* wws_worker_create(uint32_t spu_num);   /* spu_num: the SPU number the job reads at API+0 (0..5) */
 void        wws_worker_set_spu_num(wws_worker* w, uint32_t spu_num);
+uint32_t    wws_worker_spu_num(const wws_worker* w);
 struct spu_context* wws_worker_ctx(wws_worker* w);
+/* (spu-cost) w is set aside (its thread runs its jobs on another worker for a while): its context leaves the SPU
+ * reserving set if a job's GETLLAR put it there, so a thread's idle workers never fill the set (32 contexts) */
+void        wws_worker_park(wws_worker* w);
+void        wws_worker_reset(wws_worker* w);       /* after a run that came back with ok = 0 */
 
 /* Stage the job (command list, buffers, code), run its module, retire its buffers. Synchronous. */
 void wws_native_run(wws_worker* w, const wws_job* job, wws_result* out);
@@ -82,6 +95,9 @@ uint32_t wws_cell_dec(uint32_t cell);
  * that holds [ea, ea+n) is locked, `fn` changes guest bytes in it, SPU reservations on the line are
  * broken and the line-commit hook runs. */
 void wws_line_update(uint32_t ea, void (*fn)(uint8_t* line, void* arg), void* arg);
+/* The same, for an update that may find nothing to change: fn returns 0 and has written nothing, then no reservation is
+ * broken and no commit is reported (a GETLLAR without a PUTLLC). Returns what fn returned. */
+int  wws_line_try(uint32_t ea, int (*fn)(uint8_t* line, void* arg), void* arg);
 
 /* Register the C API (image WWS_NATIVE_IMAGE) in the SPU function registry. Called by the first worker and by
  * the job replay: AFTER the game module registered its images, so a wildcard (image 0) lookup of one of these

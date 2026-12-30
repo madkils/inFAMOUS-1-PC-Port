@@ -20,7 +20,9 @@
 
 /* Hoisted: code below was added above the original include block, so these
  * have to be visible from here rather than 160 lines further down. */
+#include "../../include/ps3emu/ps3_title.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
+#include "../../include/ps3emu/ps3_problems.h"
 #include <atomic>
 #include "../memory/guest_mem_atomic.h"   /* gm_load8..64 and gm_store_bytes: plain __atomic
                                             * builtins, needed on Windows too (the LLE paths use them) */
@@ -42,8 +44,13 @@
 #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
 #include "ppu_recomp.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
+#include "ps3emu/ps3_framechain.h"
+#include "ps3emu/ps3_syncstats.h"  /* PS3_SYNC_STATS */
+#include "ps3emu/ps3_cohlines.h"   /* PS3_COH_LINES */
+#include "ps3emu/ps3_host_exit.h"   /* ps3_host_end */
 #include "ps3emu/ps3_limits.h"   /* PS3RECOMP_LIMITS: runtime gauges */
 #include "ps3emu/ps3_hitchcatch.h"   /* PS3RECOMP_HITCHCATCH: the frozen-frame sampler */
+#include "ps3emu/ps3_slowframe.h"   /* (freeze-events) PS3_SLOWFRAME: main's slow frames */
 extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp: each guest thread's HLE call in flight */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 /* VSCR at thread start: NJ = 1 like the PS3 (see ppu_vscr_default in
@@ -69,6 +76,7 @@ static uint32_t loader_vscr_default(void)
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" uint32_t g_ps3_sdk_version;    /* sys_process_get_sdk_version */
 extern "C" int32_t  g_ppu_primary_prio;   /* main thread priority (sys_ppu_thread.c) */
+extern "C" void ps3_stderr_relay_flush(unsigned ms);   /* runtime/platform/stderr_relay.c (open-stall) */
 
 /* Resolve the GUEST function on the host stack (closest lifted entry below
  * each frame) -- the same trick the [BLOCK] profiler uses. */
@@ -788,9 +796,17 @@ void ps3_sampler_start(void)
  * (no allocation, no lock while it is stopped). */
 static HANDLE s_main_host_thread;
 extern "C" const char* g_hle_inflight[];
-extern "C" int ppu_stall_host_where(char* buf, int size)
+/* [debug] ps3_stopped.c: the main thread's processor time so far (ms), -1 = not known */
+extern "C" double ppu_stall_main_cpu_ms(void)
+{
+    FILETIME a, b, kt, ut;
+    if (!s_main_host_thread || !GetThreadTimes(s_main_host_thread, &a, &b, &kt, &ut)) return -1.0;
+    return ((double)(((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) + (double)(((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime)) / 1.0e4;
+}
+extern "C" int ppu_stall_main_where(char* buf, int size, int depth)      /* depth: how many functions of its stack (at most 16) */
 {
     if (!s_main_host_thread || size < 64) return 0;
+    if (depth > 16) depth = 16;
     samp_build_map();                       /* before suspending: it allocates */
     static uint64_t stk[1024];
     CONTEXT c; memset(&c, 0, sizeof c);
@@ -814,8 +830,8 @@ extern "C" int ppu_stall_host_where(char* buf, int size)
         k += snprintf(buf + k, (size_t)(size - k), "%s+%llX", nm, (unsigned long long)((uintptr_t)c.Rip - (uintptr_t)m));
     }
     k += snprintf(buf + k, (size_t)(size - k), " stack=");
-    uint32_t seen[4] = {0}; int ns = 0;
-    for (size_t i = 0; i < got / 8 && ns < 4 && k < size - 16; i++) {
+    uint32_t seen[16] = {0}; int ns = 0;
+    for (size_t i = 0; i < got / 8 && ns < depth && k < size - 16; i++) {
         const uint32_t f = samp_lookup((uintptr_t)stk[i]);
         if (!f || f == g) continue;
         int dup = 0; for (int j = 0; j < ns; j++) dup |= seen[j] == f;
@@ -825,14 +841,58 @@ extern "C" int ppu_stall_host_where(char* buf, int size)
     }
     return k;
 }
+extern "C" int ppu_stall_host_where(char* buf, int size) { return ppu_stall_main_where(buf, size, 4); }
+/* (ps3_crash.c) the function of the game that this code belongs to, 0x80000000 + its place for a job's, 0 = none; and what the calling thread did last
+ * for the game */
+extern "C" uint32_t ppu_function_of(uintptr_t code) { samp_build_map(); return samp_lookup(code); }
+extern "C" PPU_THREAD_LOCAL const char* g_last_hle_name;
+extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+extern "C" void ppu_crash_where(char* to, int size)
+{
+    if (g_active_ctx) snprintf(to, (size_t)size, "a thread of the game: last system call %s, lr %08X, ctr %08X, r3 %08X", g_last_hle_name ? g_last_hle_name : "-",
+                               (uint32_t)g_active_ctx->lr, (uint32_t)g_active_ctx->ctr, (uint32_t)g_active_ctx->gpr[3]);
+    else snprintf(to, (size_t)size, "a thread of the port");
+}
 #else
 void ps3_sampler_start(void) {}
 extern "C" int ppu_stall_host_where(char* buf, int size) { (void)buf; (void)size; return 0; }
+extern "C" int ppu_stall_main_where(char* buf, int size, int depth) { (void)buf; (void)size; (void)depth; return 0; }
+extern "C" double ppu_stall_main_cpu_ms(void) { return -1.0; }
 #endif
 
 #else   /* !_WIN32: no host sampler; PS3_STALL_MS (runtime/diag/ps3_limits.c) names no main-thread place */
 void ps3_sampler_start(void) {}
 extern "C" int ppu_stall_host_where(char* buf, int size) { (void)buf; (void)size; return 0; }
+extern "C" int ppu_stall_main_where(char* buf, int size, int depth) { (void)buf; (void)size; (void)depth; return 0; }
+extern "C" double ppu_stall_main_cpu_ms(void) { return -1.0; }
+/* (ps3_crash.c) as above, for a thread that has just failed: nothing is allocated, the tables are looked through from end to end */
+#include <dlfcn.h>
+extern "C" uint32_t spu_registry_size(void);
+extern "C" int      spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr);
+extern "C" uint32_t ppu_function_of(uintptr_t code)
+{
+    uintptr_t best = 0;
+    uint32_t  name = 0;
+    for (uint64_t k = 0; k < function_table_count; k++) {
+        const uintptr_t h = (uintptr_t)function_table[k].func;
+        if (h <= code && h > best) { best = h; name = (uint32_t)function_table[k].addr; }
+    }
+    for (uint32_t k = 0, n = spu_registry_size(); k < n; k++) {
+        void* host = nullptr; uint32_t ls = 0;
+        if (spu_registry_entry(k, &host, &ls) && host && (uintptr_t)host <= code && (uintptr_t)host > best) { best = (uintptr_t)host; name = 0x80000000u | ls; }
+    }
+    Dl_info a, b;                       /* (the last function of the library is not the owner of what comes behind it) */
+    if (!best || code - best > 0x20000 || !dladdr((void*)code, &a) || !dladdr((void*)best, &b) || a.dli_fbase != b.dli_fbase) return 0;
+    return name;
+}
+extern "C" PPU_THREAD_LOCAL const char* g_last_hle_name;
+extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+extern "C" void ppu_crash_where(char* to, int size)
+{
+    if (g_active_ctx) snprintf(to, (size_t)size, "a thread of the game: last system call %s, lr %08X, ctr %08X, r3 %08X", g_last_hle_name ? g_last_hle_name : "-",
+                               (uint32_t)g_active_ctx->lr, (uint32_t)g_active_ctx->ctr, (uint32_t)g_active_ctx->gpr[3]);
+    else snprintf(to, (size_t)size, "a thread of the port");
+}
 #endif
 
 extern "C" uint8_t* vm_base;   /* defined by the host */
@@ -1110,10 +1170,24 @@ extern "C" void ppu_resv_line_note(uint64_t ea)
      * breaks by CAS from exactly what it read, so re-pointing it cannot be
      * undone by a notifier for the line it leaves. liblv2's lwmutex spins
      * issue this on every iteration. */
+    if (PS3_COH_LINES_ON()) g_ps3_coh_lines->from(__builtin_return_address(0), PS3_COH_SWAP);
     spu_coh_ppu_reserve((uint32_t)ea);
     t_resv_noted = 1;
 }
 
+/* The caller has just compared its own reserve_addr with ea, so "lost" here means another thread took it in between: rare, and
+ * never many times in a row. Many times in a row means g_active_ctx is not the caller's: a hook made an indirect call with a
+ * copy of the registers (ps3_indirect_call keeps the context it was given), and every lwarx / stwcx. loop after it would spin
+ * for ever (pc_shadow.c did, 2026-12-22). Then the compare-and-swap alone decides. */
+static PPU_THREAD_LOCAL uint32_t t_resv_lost;      /* times running; every stwcx. that gets past the check clears it */
+static int resv_wrong_ctx(uint64_t ea)
+{
+    if (++t_resv_lost < 64u) return 0;
+    static std::atomic<int> said{0};
+    if (!said.exchange(1)) fprintf(stderr, "[ppu] a stwcx. on 0x%08X lost its reservation 64 times running: a call was made with a copy of the registers; the swap alone decides\n", (uint32_t)ea);
+    g_active_ctx = nullptr;               /* the next indirect call names the right one again */
+    return 1;
+}
 /* PPU_TOC_FOLD (ppu-mem): the runtime's guest stores clear a folded TOC entry first (below). */
 static inline void ppu_toc_note_write(uint32_t ea, uint32_t n);
 extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
@@ -1128,7 +1202,8 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
     if (resv_diag() && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
+    if (self && self->reserve_addr != (uint32_t)ea && !resv_wrong_ctx(ea)) { resv_unlock(L); return 0; }   /* reservation lost */
+    t_resv_lost = 0;
     /* On a line an SPU has reserved, take the lock-line lock around the CAS and
      * notify: the same serialization the coherent stores use, so a PPU commit
      * cannot land inside an SPU PUTLLC's compare/commit window (nor the
@@ -1153,7 +1228,10 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
                                          0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     if (noted) spu_coh_ppu_drop();
     if (coh) {
-        if (ok) spu_coh_notify_write_from_ppu((uint32_t)ea);
+        if (ok) {
+            if (PS3_COH_LINES_ON()) g_ps3_coh_lines->from(__builtin_return_address(0), PS3_COH_SWAP);
+            spu_coh_notify_write_from_ppu((uint32_t)ea);
+        }
         spu_lockline_unlock_mask(llm);
     }
     /* The word-level break is for threads on the old (un-noted) path; with the
@@ -1223,7 +1301,8 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
     if (resv_diag() && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
+    if (self && self->reserve_addr != (uint32_t)ea && !resv_wrong_ctx(ea)) { resv_unlock(L); return 0; }
+    t_resv_lost = 0;
     const int noted = t_resv_noted;
     t_resv_noted = 0;
     int coh = noted || spu_coh_is_reserved((uint32_t)ea);
@@ -1233,7 +1312,10 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
              __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     if (noted) spu_coh_ppu_drop();
     if (coh) {
-        if (ok) spu_coh_notify_write_from_ppu((uint32_t)ea);
+        if (ok) {
+            if (PS3_COH_LINES_ON()) g_ps3_coh_lines->from(__builtin_return_address(0), PS3_COH_SWAP);
+            spu_coh_notify_write_from_ppu((uint32_t)ea);
+        }
         spu_lockline_unlock_mask(llm);
     }
     if (ok && !noted) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
@@ -1763,6 +1845,7 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
             const uint64_t _llm = spu_lockline_mask_range(_ca, (uint32_t)(n)); \
             spu_lockline_lock_mask(_llm);                                     \
             gm_store_bytes(vm_base + _ca, (src), (n));                           \
+            if (PS3_COH_LINES_ON()) g_ps3_coh_lines->from(__builtin_return_address(0), PS3_COH_STORE); \
             spu_coh_notify_write_from_ppu(_ca);                               \
             spu_lockline_unlock_mask(_llm);                                   \
         } else {                                                              \
@@ -1840,7 +1923,8 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
     if (s_on < 0) { const char* e = getenv("PS3_NULL_READ"); s_on = (e && *e == '0') ? 0 : 1; }
     if (!s_on) return;
     static long s_n = 0;
-    if (s_n++ >= 16) return;
+    if (s_n >= 16) return;   /* not s_n++ here: a loop of 2^31 reads wrapped it, and the log took a gigabyte */
+    s_n++;
     fprintf(stderr, "[null-read] guest read%d from 0x%08X (NULL+0x%X) by guest-fn=0x%08X%s" "\n",
             width * 8, a, a, ppu_prof_resolve_host(ra),
             s_n == 16 ? "  [further NULL reads not reported]" : "");
@@ -2222,6 +2306,7 @@ extern "C" void ppu_store_coh_notify(uint32_t ea, uint32_t n)
 {
     const uint64_t m = spu_lockline_mask_range(ea, n);
     spu_lockline_lock_mask(m);
+    if (PS3_COH_LINES_ON()) g_ps3_coh_lines->from(__builtin_return_address(0), PS3_COH_STORE);
     spu_coh_notify_write_from_ppu(ea);
     spu_lockline_unlock_mask(m);
 }
@@ -2230,6 +2315,7 @@ extern "C" void ppu_store_coh_notify(uint32_t ea, uint32_t n)
  * first reserved line between the store's two reads of the page byte. The line's own bit
  * decides, as the re-check of vm_mm_after would have (bit alone: PPU_ST_LEAN's reasoning). */
 extern "C" unsigned char* const g_spu_coh_bitmap;
+extern "C" void* ps3_coh_lines_game_address(void) { return function_table_count ? (void*)function_table[0].func : nullptr; }
 extern "C" void ppu_store_pm_recheck(uint32_t ea, uint32_t n)
 {
     const uint32_t line = ea >> 7;
@@ -2320,8 +2406,7 @@ extern "C" int ppu_lean_flags(void) { return __atomic_load_n(&s_lean_flags, __AT
 /* The careful store, out of line: what a PPU_MM store did when the page map did not clear it. */
 extern "C" unsigned char* const g_spu_coh_bitmap;
 extern "C++" {   /* (inside the accessors' extern "C" block) */
-extern "C" int g_coh_slowstat; extern "C" void coh_slow_note(uint32_t ea, void* ra);
-template <typename T> static inline void ppu_lean_st(uint32_t ea, T v, void (*full)(uint64_t, T))
+template <typename T> static inline void ppu_lean_st(uint32_t ea, T v, void (*full)(uint64_t, T), const void* ra)
 {
     ppu_toc_note_write(ea, (uint32_t)sizeof(T));
     const uint32_t hi = (ppu_vm_size != 0 && ppu_vm_size < 0xE0000000u) ? ppu_vm_size : 0xE0000000u;
@@ -2340,20 +2425,28 @@ template <typename T> static inline void ppu_lean_st(uint32_t ea, T v, void (*fu
                 ppu_store_coh_notify(ea, (uint32_t)sizeof(T));
             return;
         }
+        if (PS3_COH_LINES_ON()) {
+            T raw = v;
+            if (sizeof(T) == 2) raw = (T)__builtin_bswap16((uint16_t)v);
+            else if (sizeof(T) == 4) raw = (T)__builtin_bswap32((uint32_t)v);
+            else if (sizeof(T) == 8) raw = (T)__builtin_bswap64((uint64_t)v);
+            g_ps3_coh_lines->open(ra, memcmp(vm_base + ea, &raw, sizeof raw) == 0);
+            full(ea, v);
+            g_ps3_coh_lines->close();
+            return;
+        }
     }
-    if (__builtin_expect(g_coh_slowstat, 0)) coh_slow_note(ea, __builtin_return_address(0));
     full(ea, v);
 }
 }   /* extern "C++" */
-extern "C" void ppu_lean_st8(uint32_t ea, uint8_t v)   { ppu_lean_st<uint8_t>(ea, v, vm_write8); }
-extern "C" void ppu_lean_st16(uint32_t ea, uint16_t v) { ppu_lean_st<uint16_t>(ea, v, vm_write16); }
-extern "C" void ppu_lean_st32(uint32_t ea, uint32_t v) { ppu_lean_st<uint32_t>(ea, v, vm_write32); }
-extern "C" void ppu_lean_st64(uint32_t ea, uint64_t v) { ppu_lean_st<uint64_t>(ea, v, vm_write64); }
+extern "C" void ppu_lean_st8(uint32_t ea, uint8_t v)   { ppu_lean_st<uint8_t>(ea, v, vm_write8, __builtin_return_address(0)); }
+extern "C" void ppu_lean_st16(uint32_t ea, uint16_t v) { ppu_lean_st<uint16_t>(ea, v, vm_write16, __builtin_return_address(0)); }
+extern "C" void ppu_lean_st32(uint32_t ea, uint32_t v) { ppu_lean_st<uint32_t>(ea, v, vm_write32, __builtin_return_address(0)); }
+extern "C" void ppu_lean_st64(uint32_t ea, uint64_t v) { ppu_lean_st<uint64_t>(ea, v, vm_write64, __builtin_return_address(0)); }
 
 /* ppu_mem_fast_init's last step: what a lean lift needs before its first instruction. */
 static void ppu_lean_init(void)
 {
-    { const char* e = getenv("PS3_COH_SLOWSTAT"); g_coh_slowstat = e && *e == '1'; }
     const int f = ppu_lean_flags();
     if (!f) return;
     if (f & 1) {
@@ -2440,8 +2533,7 @@ static void ppu_mem_fast_init(void)
  * large ranges committed up front, the rest reserved as before (committed on first touch
  * by the host's handler). Anything missing -- the switch, the privilege, enough contiguous
  * physical memory, the address range -- gives the plain reservation, as before.
- *   PS3_LARGE_PAGES=1                 the ELF + data (2..16 MB: the first 2 MB
- *                                     keep 4 KB pages, the null page guard needs them), the main stack's 4 MB below
+ *   PS3_LARGE_PAGES=1                 the ELF + data (0..16 MB), the main stack's 4 MB below
  *                                     0x10000000 and the first 224 MB of the heap (0x40000000)
  *   PS3_LARGE_PAGES=lo-hi[,lo-hi...]  hex guest ranges (rounded out to 2 MB)
  * Pages in these ranges cannot be write-protected one by one, so PS3RECOMP_WTRACK falls back
@@ -2472,7 +2564,7 @@ static uint8_t* ppu_vm_reserve_large(uint64_t size, const char* spec)
     enum { MAXR = 16 };
     uint64_t lo[MAXR], hi[MAXR]; int n = 0;
     if (!strcmp(spec, "1")) {
-        lo[0] = 0x00200000ull; hi[0] = 0x01000000ull;
+        lo[0] = 0x00000000ull; hi[0] = 0x01000000ull;
         lo[1] = 0x0FC00000ull; hi[1] = 0x10000000ull;
         lo[2] = 0x40000000ull; hi[2] = 0x4E000000ull;
         n = 3;
@@ -2497,16 +2589,10 @@ static uint8_t* ppu_vm_reserve_large(uint64_t size, const char* spec)
         lo[m] = lo[i]; hi[m] = hi[i]; m++;
     }
     if (!m) { fprintf(stderr, "[ppu-mem] large pages: no range in PS3_LARGE_PAGES=%s\n", spec); return nullptr; }
-    /* first the 4 GB-aligned places above 4 GB, like the plain window (PS3_VM_HIGH, GitHub #99: a window below
-     * 4 GB made the autosave's folder name come out empty), then anywhere */
-    const char* pe = getenv("PS3_VM_HIGH");
-    const int nhigh = (pe && pe[0] == '0') ? 0 : 64;
-    for (int attempt = 0; attempt < nhigh + 4; attempt++) {
+    for (int attempt = 0; attempt < 4; attempt++) {
         /* a free, large-page-aligned window of the size: find one, give it back, take it in pieces */
-        void* want = attempt < nhigh ? (void*)((uintptr_t)(attempt + 1) << 32) : nullptr;
-        uint8_t* probe = (uint8_t*)VirtualAlloc(want, (SIZE_T)(want ? size : size + lp), MEM_RESERVE, PAGE_NOACCESS);
-        if (!probe) { if (want) continue; break; }
-        if (want && probe != (uint8_t*)want) { VirtualFree(probe, 0, MEM_RELEASE); continue; }
+        uint8_t* probe = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)(size + lp), MEM_RESERVE, PAGE_NOACCESS);
+        if (!probe) break;
         uint8_t* base = (uint8_t*)(((uintptr_t)probe + lp - 1) & ~(uintptr_t)(lp - 1));
         VirtualFree(probe, 0, MEM_RELEASE);
         void* got[2 * MAXR + 1]; int ng = 0, bad = 0;
@@ -2531,8 +2617,8 @@ static uint8_t* ppu_vm_reserve_large(uint64_t size, const char* spec)
             at = hi[i];
         }
         if (!bad) {
-            fprintf(stderr, "[ppu-mem] large pages: %llu MB of guest memory in %llu KB pages (%d range(s)), window at %p\n",
-                    (unsigned long long)(big >> 20), (unsigned long long)(lp >> 10), m, (void*)base);
+            fprintf(stderr, "[ppu-mem] large pages: %llu MB of guest memory in %llu KB pages (%d range(s))\n",
+                    (unsigned long long)(big >> 20), (unsigned long long)(lp >> 10), m);
             return base;
         }
         for (int k = 0; k < ng; k++) VirtualFree(got[k], 0, MEM_RELEASE);
@@ -2947,7 +3033,7 @@ extern "C" int ppu_native_memset(ppu_context* ctx)
  * uses (tools/ppu_fastpath.py). Neither file = nothing registers and these do nothing. */
 #include "../../include/ps3emu/ppu_hooks.h"
 extern "C" { PS3_MV_DEF(volatile uint8_t, g_ppu_patch, [256], ) }   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
-enum { PPU_HOOK_MAX = 256 };   /* (2026-11-29) was 64: the lift has 79 slots now -- 15 were dropped silently (cheats, FOV, the render thread's fences) */
+enum { PPU_HOOK_MAX = 2048 };   /* (2026-11-29) was 64: the lift has 79 slots now -- 15 were dropped silently (cheats, FOV, the render thread's fences) */
 static struct { uint32_t addr; ppu_hook_fn volatile* slot; } s_ppu_hooks[PPU_HOOK_MAX];
 static int s_ppu_hook_n;
 static uint8_t s_ppu_patch_lifted[256];
@@ -2993,6 +3079,37 @@ extern "C" int ppu_hook_set(uint32_t addr, ppu_hook_fn fn)
     }
     return 0;
 }
+/* A hook set by the game's own library whose place it does not have (its address is not in the list of hooks, or the library was
+ * translated before the line was added) never runs, and nothing else shows it: one line that names them. The engine's own early
+ * hooks are left out, some of them are another title's. */
+static void ppu_hook_say_missing(void)
+{
+    char at[400]; int n = 0, k = 0;
+    if (!function_table_count) return;
+    at[0] = 0;
+    for (int i = 0; i < s_ppu_hook_npend; i++) {
+        const uint32_t addr = s_ppu_hook_pending[i].addr;
+        if (!s_ppu_hook_pending[i].fn || ppu_hook_exists(addr)) continue;
+#ifdef _WIN32
+        HMODULE game = 0, its = 0;
+        const DWORD how = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if (!GetModuleHandleExA(how, (LPCSTR)(const void*)function_table, &game) || !GetModuleHandleExA(how, (LPCSTR)(uintptr_t)s_ppu_hook_pending[i].fn, &its) ||
+            game != its || game == GetModuleHandleA(NULL)) continue;
+#endif
+        n++;
+        if (k < (int)sizeof at - 16) k += snprintf(at + k, sizeof at - (size_t)k, " %08X", addr);
+    }
+    if (n) fprintf(stderr, "[hook] %d of the game library's hooks have no place in it and never run:%s%s\n", n, at, k >= (int)sizeof at - 16 ? " ..." : "");
+}
+/* (spoons probe) the function now in a hook slot (or waiting for it), so a later diagnostic can chain to it */
+extern "C" ppu_hook_fn ppu_hook_get(uint32_t addr)
+{
+    for (int i = 0; i < s_ppu_hook_n; i++)
+        if (s_ppu_hooks[i].addr == addr) return __atomic_load_n(s_ppu_hooks[i].slot, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < s_ppu_hook_npend; i++)
+        if (s_ppu_hook_pending[i].addr == addr) return s_ppu_hook_pending[i].fn;
+    return 0;
+}
 extern "C" int ppu_patch_lifted(int slot)
 {
     return slot >= 0 && slot < 256 && s_ppu_patch_lifted[slot];
@@ -3022,9 +3139,14 @@ extern "C" void ppu_recomp_register(void)
     }
     for (uint64_t i = 0; i < function_table_count; i++)
         ppu_register_function(function_table[i].addr, function_table[i].func);
+    ppu_hook_say_missing();
     /* Track D (libs/game/inf2_dlogic.c): the title's main-thread logic redone natively, through the lift's
      * hook slots (PS3_D=0: none set). Also keeps that file in the link (the engine is a static library). */
+#if PS3_TITLE_INF2
     inf2_dlogic_install();
+#else
+    fprintf(stderr, "[title] inFAMOUS 2's systems are not in this build: no hook, no native job, no address of it\n");
+#endif
     /* Override the mis-lifted optimized memmove with a correct native one. */
     if (getenv("YDKJ_MEMFIX")) {
         ppu_register_function(0x0036FA74u, ydkj_memmove_0036FA74);
@@ -3590,7 +3712,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
               unsigned ti = (unsigned)ctx->thread_id < NC_T
                             ? (unsigned)ctx->thread_id : 0;
               long s_n = s_nt[ti];
-              s_nt[ti] = s_n + 1;
+              if (s_n <= NC_PER) s_nt[ti] = s_n + 1;       /* (stops counting: an endless caller wrapped it and it printed again) */
               if (s_n < NC_PER)
                   /* r12 is NOT reliable here: a vtable bctrl loads ctr from
                    * the OPD directly and never writes r12, so it prints stale
@@ -3640,7 +3762,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          * error code. Tokyo Jungle: cellAudioSetNotifyEventQueue(key=0x23A0)
          * "failed" with status 0x23A0 -- the key itself. Say so."*/
         static std::atomic<int> n = 0;
-        if (n.fetch_add(1, std::memory_order_relaxed) < 400)
+        if (n.load(std::memory_order_relaxed) < 400 && n.fetch_add(1, std::memory_order_relaxed) < 400)     /* (the load: an endless caller must not wrap it) */
         { char who[64]; ppu_guest_caller(who, sizeof who);
           if (n <= 400) {
             /* The lifted import thunk leaves the OPD address it loaded in r12,
@@ -3805,16 +3927,15 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             return;
         }
     }
-    /* Stuck-loop guard: a divergence (e.g. an object with a null function
-     * pointer) can make the game spin on the same unresolved target forever.
-     * Detect a long run of identical unresolved targets and bail so the run
-     * stays fast and the log readable. */
+    /* A long run of calls to the same unresolved target is said once more, with where it comes from. It does not end the
+     * game: one such call a picture is harmless and made 2000 in half a minute. PPU_STUCKMAX=<n> (tests): the run ends at n. */
     static uint32_t last = 0xFFFFFFFFu; static uint32_t streak = 0;
-    static std::atomic<uint32_t> stuckmax = 0; if (!stuckmax) { const char* e=getenv("PPU_STUCKMAX"); stuckmax = e?(uint32_t)strtoul(e,0,0):2000u; }
+    static std::atomic<int64_t> s_max = -1; if (s_max < 0) { const char* e = getenv("PPU_STUCKMAX"); s_max = e ? (int64_t)(uint32_t)strtoul(e, 0, 0) : 0; }
+    const uint32_t stuckmax = (uint32_t)s_max;
     uint32_t cur = (uint32_t)ctx->ctr;
     if (cur == last) {
-        if (++streak == stuckmax) {
-            fprintf(stderr, "[ppu] FATAL: stuck calling 0x%08X (%u times) -- aborting run\n", cur, streak);
+        if (streak < 0xFFFFFFFFu && ++streak == (stuckmax ? stuckmax : 2000u)) {
+            fprintf(stderr, "[ppu] %s 0x%08X was called %u times in a row and is no function%s\n", stuckmax ? "FATAL:" : "still:", cur, streak, stuckmax ? " -- ending the run" : ": left out");
             /* The target alone rarely says why. Dump the descriptor the guest
              * dereferenced (r9/r11/r12 are where the ELFv1 idiom keeps it) and
              * the words at the target, so a garbage OPD is distinguishable from
@@ -3833,13 +3954,15 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                     (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[31]);
             ppu_log_host_chain("stuck-caller");
             ppu_dump_guest_stack(ctx, "stuck-caller");
-            fflush(stderr); exit(3);
+            fflush(stderr);
+            if (stuckmax) ps3_host_end(3);
         }
         return;   /* don't spam the log on a tight retry loop */
     }
     last = cur; streak = 0;
     fprintf(stderr, "[ppu] unresolved indirect call -> 0x%08X (tid=%llu lr=0x%08X)\n",
             (uint32_t)ctx->ctr, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
+    ps3_problem("game call", "%08X, called from %08X, is no function: left out", (uint32_t)ctx->ctr, (uint32_t)ctx->lr);
     /* With no NID table the very first one of these is the expected outcome
      * rather than a mystery, so name the cause instead of the symptom. */
     { extern uint32_t ps3_hle_count(void);
@@ -4057,6 +4180,7 @@ extern "C" __attribute__((weak)) void ppu_gcm_pump(void);
 extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
 
 extern "C" uint32_t sys_mem_user_mb(void);   /* sys_memory.c: PS3_USER_MEMORY_MB */
+extern "C" { extern void (*volatile g_ps3_io_note)(int read_done); }   /* runtime/syscalls/sys_timer.c */
 extern "C" void lv2_syscall(ppu_context* ctx)
 {
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
@@ -4094,18 +4218,24 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* It also closes the PS3_FTRACE span: how long this thread sat in the
      * syscall, and at which guest call site (lr at entry). */
     struct _ScGuard {
-        ppu_context* c; uint64_t num, t0; uint32_t lr;
+        ppu_context* c; uint64_t num, t0; uint32_t lr; uint64_t sf0; uint32_t obj; uint64_t y0;
         ~_ScGuard() { unsigned t = (unsigned)c->thread_id;
+                      if (t == 1) ps3_fc_end();
                       if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = 0;
+                      if (y0) ps3_sync_note((uint32_t)num, obj, lr, t, y0, 0);
+                      if (sf0) ps3_sf_syscall((uint32_t)num, lr, ps3_sf_tsc() - sf0);   /* (freeze-events) PS3_SLOWFRAME */
                       if (PS3_FT_ON() && t0) {
                           const uint64_t t1 = ps3_ft_now();
                           if (num == 141) ps3_ft_usleep(t, lr, t0, t1);   /* sys_timer_usleep */
                           else if (t1 - t0 >= ps3_ft_min_ns())
                               ps3_ft_span(PS3_FT_SYSCALL, t, (uint32_t)num, lr, t0, t1);
                       } }
-    } _sg{ ctx, num, PS3_FT_ON() ? ps3_ft_now() : 0, (uint32_t)ctx->lr };
+    } _sg{ ctx, num, PS3_FT_ON() ? ps3_ft_now() : 0, (uint32_t)ctx->lr, ps3_sf_main() ? ps3_sf_tsc() : 0,
+           (uint32_t)ctx->gpr[3], PS3_SYNC_ON() ? ps3_sync_clock() : 0 };
+    if (ctx->thread_id == 1) ps3_fc_begin(PS3_FC_SYSTEM, (uint32_t)ctx->lr);
     { unsigned t = (unsigned)ctx->thread_id;
       if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(0); }   /* (native/main) PS3_IO_WAIT: the file thread moved on */
     /* PS3_SC_BT_LR=<hex>[,<hex>...]: dump the guest stack (and the thread's
      * recent indirect calls) the first 4 times a syscall is made from one of
      * these call sites (guest lr at entry). For call sites reached only
@@ -4411,6 +4541,8 @@ extern "C" void lv2_syscall(ppu_context* ctx)
             fprintf(stderr, "[ppu] lv2_syscall %llu (stub)\n", (unsigned long long)num);
             logged++;
         }
+        /* (871, the console's own access check, is asked at every start: OK is its answer) */
+        if (num != 871) ps3_problem("game call", "the system call %llu is not known: answered with OK", (unsigned long long)num);
         /* The UNIMPLEMENTED syscalls are the ones a trace is most wanted for, and
          * they were the only ones it skipped: sc_trace ran on both handled paths
          * but not here, so PS3_SCTRACE showed everything except the gaps. Snapshot
@@ -4697,6 +4829,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
     if (!fn) {
         fprintf(stderr, "[ppu] thread entry 0x%08X (cia=0x%08X) not registered\n",
                 code, (uint32_t)ctx->cia);
+        ps3_problem("game call", "a thread was to start at %08X, which is no function", code);
         return;
     }
     g_active_ctx = ctx;
@@ -4812,6 +4945,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
                         " (opd: %08X %08X %08X %08X)\n",
                 opd_addr, code, vm_read32(opd_addr), vm_read32(opd_addr + 4),
                 vm_read32(opd_addr + 8), vm_read32(opd_addr + 12));
+        ps3_problem("game call", "%08X, called by the port, is no function: left out", code);
         return 0; }
 
     /* Private callback stack per host thread, from the guest stack region:
@@ -4920,7 +5054,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     {
         const int rc = spu_jobreplay_main();
 #ifdef _WIN32
-        if (rc >= 0) { fflush(stdout); fflush(stderr); ExitProcess((UINT)rc); }
+        if (rc >= 0) { fflush(stdout); fflush(stderr); ps3_stderr_relay_flush(2000); ExitProcess((UINT)rc); }
 #else
         if (rc >= 0) { fflush(stdout); fflush(stderr); _exit(rc); }   /* no atexit/destructors, as ExitProcess */
 #endif
@@ -4929,6 +5063,8 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     /* PS3_CPU_PLACE / PS3_HIGHQOS (host_place.h): this thread runs the guest's
      * main PPU thread, the frame's game logic. */
     ps3_host_place_self(PS3_PLACE_MAIN);
+    ps3_sync_begin();      /* PS3_SYNC_STATS */
+    ps3_coh_lines_begin(); /* PS3_COH_LINES */
 
     g_ppu_thread_entry_trampoline = ppu_thread_entry_trampoline;
 
@@ -4958,7 +5094,9 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * sys_mutex -- LBP's main + bringup threads both held the GCM lock at once
      * and concurrently-emitted fences vanished (the boot-loading stall). */
     { extern uint64_t ppu_thread_register_main(void);
-      ctx.thread_id = ppu_thread_register_main(); }
+      ctx.thread_id = ppu_thread_register_main();
+      extern const ppu_context* volatile g_ppu_main_ctx;   /* ps3_thread_dump_now */
+      g_ppu_main_ctx = &ctx; }
 
     /* PS3 process-entry ABI: the loader hands _start register state the CRT
      * (_initialize) consumes directly:

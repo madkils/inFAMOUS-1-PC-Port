@@ -106,7 +106,8 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
  * RSX_REMAP_ONE = 1, anything else 0). A unit is converted only when EVERY
  * reference to it is a plain Sample at a projected texcoord
  * ((input.tcN * _rsx_inv_w(input.position)).xy, the screen position the
- * game's decals and blends use); the units converted come back in
+ * game's decals and blends use) or at r[k].xy = tcN.xy / tcN.z (the first
+ * inFAMOUS' decals); the units converted come back in
  * *applied. Returns 0, or -1 if the buffer would overflow (text unchanged). */
 int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
                          const u8 att[16], const u8 sel[16][4], u32* applied);
@@ -237,6 +238,7 @@ int rsx_fp_apply_alpha_test_buffered(
 void rsx_fp_alpha_aa_set(int mip, int cov);
 int  rsx_fp_alpha_aa_mip(void);
 int  rsx_fp_alpha_aa_cov(void);
+u64  rsx_fp_text_settings(void);   /* (hitch20) what can change a text while the game runs, as a number */
 /* The epilogue: 1 when it was rewritten, 0 when nothing applies (off, another
  * comparison), -1 when the text is not the test's own. no_cov: the program
  * also exports depth (its signature changes later): mip only. A mip epilogue

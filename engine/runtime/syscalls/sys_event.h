@@ -65,6 +65,15 @@ typedef struct sys_event_queue_info {
      * arrive; later receives fail the same way rather than re-blocking. */
     int          cancelled;
 
+    /* sys_event_queue_destroy. The lock and the condition variable are made
+     * once per slot and never deleted: a thread still waiting on a queue that
+     * is destroyed takes the lock again when it wakes. waiters = the threads
+     * waiting now; gen goes up with every destroy, so a waiter sees that its
+     * queue is gone even when the slot already holds a new one. */
+    int          lock_made;
+    int          waiters;
+    uint32_t     gen;
+
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE not_empty;
@@ -150,6 +159,8 @@ int64_t sys_event_flag_get(ppu_context* ctx);
 
 /* Registration */
 void sys_event_init(lv2_syscall_table* tbl);
+
+int ps3_pc_sync_on(void);          /* sys_lwsync.c: PS3_PC_SYNC */
 
 /* Public helper for non-syscall callers (e.g. SPU group/thread bridges
  * that need to notify PPU code of completion). Pushes an event into

@@ -26,8 +26,10 @@
 #include "spu_context.h"
 #include "spu_dma.h"
 #include "spu_jobrec.h"
+#include "ps3emu/ps3_title.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FT_SPU_JOB: one span per job call (stats mode) */
 #include "../platform/win32_compat.h"
+#include "../../libs/spurs/wws_native.h"   /* g_wws_pm: the title's job manager */
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -88,6 +90,9 @@ typedef struct jr_ev {
 /* The runtime context a job starts from / ends with (everything of
  * spu_context that dispatch, the MFC engine or the job can read, except the
  * register file and local store, which are stored beside it). */
+/* The recordings' own slot count: SPU_RESIDENT_CODE_SLOTS grew to 32 (io-spoons), the file format kept 16
+ * (a replay restores 16 and clears the rest; a job recorded with a slot past 16 loses that slot). */
+#define JR_CODE_SLOTS 16
 typedef struct jr_state {
     uint32_t pc, status, stop_code, spu_id, spu_group_id;
     int32_t  image_id, resident_ovl, resident_task, module_img_a00, policy_mode, park_on_empty_inmbox;
@@ -96,7 +101,7 @@ typedef struct jr_state {
     uint32_t code_base, host_depth, sn_defer, drain_ret_pc, irq_frame_set, ls_is_store;
     uint64_t steps, resv_word;
     uint8_t  resv_line[128];
-    struct { uint32_t lsa, size, source_ea; int32_t image_id; uint32_t reloc; } resident_code[SPU_RESIDENT_CODE_SLOTS];
+    struct { uint32_t lsa, size, source_ea; int32_t image_id; uint32_t reloc; } resident_code[JR_CODE_SLOTS];
     uint32_t list_stall_mask, list_stall_stat;
     uint32_t list_stall_elem_lsa[32], list_stall_remaining[32], list_stall_dest_lsa[32], list_stall_cmd[32];
     uint64_t list_stall_ea_base[32];
@@ -124,7 +129,11 @@ typedef struct jr_hdr {
 /* ------------------------------------------------------------------------- */
 static char     s_dir[1024];
 const char* spu_jobrec_dir(void) { return s_dir; }   /* spu_patch.c: spu_patches.txt goes beside the jobs */
+#if PS3_TITLE_INF2
 static uint32_t s_ret_pc = 0x3218;
+#else
+static uint32_t s_ret_pc = 0x3258;   /* inFAMOUS 1's older job manager: its `bisl r0,r5` at LS 0x3254 calls the job */
+#endif
 static long     s_max = 8, s_every = 1;
 static uint64_t s_after_ms = 0, s_gap_ms = 0;
 static uint8_t  s_want[JR_MAX_OVL];      /* 1 = record this overlay id */
@@ -135,6 +144,7 @@ static volatile long long s_calls[JR_MAX_OVL], s_ns[JR_MAX_OVL], s_max_ns[JR_MAX
 static volatile long      s_recorded[JR_MAX_OVL], s_seen[JR_MAX_OVL];
 static volatile long long s_last_rec_ms[JR_MAX_OVL];
 static volatile long      s_aborted, s_overflow, s_skipped_nested;
+static volatile long      s_detached;   /* jobs that lost their wrapper to a restart and were still followed to their end */
 static volatile long long s_last_stat_ms;
 static volatile long long s_rec_ns;          /* host time spent recording (capture + file) */
 
@@ -220,7 +230,12 @@ typedef struct jr_tls {
     unsigned     skip;        /* JR_SKIP_*: the recorder's own call of a hooked operation, consumed by its hook */
     uint32_t     depth0;      /* ctx->host_depth at the job call */
     int          recording, replaying;
+    int          detached;    /* a restart unwound the wrapper's host frames: the job runs on from the driver */
     spu_context* ctx;
+    /* the open job (recording / statistics): what its end needs once the wrapper is gone */
+    int          ovl;
+    uint32_t     entry;
+    uint64_t     q0, now_ms, begin_ns;   /* start of the call, its time stamp, host time spent in jr_rec_begin */
     /* recording */
     jr_ev*   ev;   uint32_t n_ev, cap_ev;
     uint8_t* data; uint32_t n_data, cap_data;
@@ -306,7 +321,7 @@ static void jr_capture(spu_context* c, jr_state* s)
     s->ls_is_store = c->ls == c->ls_store;
     s->steps = c->steps; s->resv_word = SPU_RESV_LOAD(c);
     memcpy(s->resv_line, c->resv_line, 128);
-    for (int i = 0; i < SPU_RESIDENT_CODE_SLOTS; i++) {
+    for (int i = 0; i < JR_CODE_SLOTS; i++) {
         s->resident_code[i].lsa = c->resident_code[i].lsa;
         s->resident_code[i].size = c->resident_code[i].size;
         s->resident_code[i].source_ea = c->resident_code[i].source_ea;
@@ -344,13 +359,15 @@ static void jr_restore(spu_context* c, const jr_state* s)
     c->drain_ret_pc = s->drain_ret_pc; c->irq_frame = NULL;
     c->steps = s->steps; c->resv_word = s->resv_word;
     memcpy(c->resv_line, s->resv_line, 128);
-    for (int i = 0; i < SPU_RESIDENT_CODE_SLOTS; i++) {
+    memset(c->resident_code, 0, sizeof c->resident_code);
+    for (int i = 0; i < JR_CODE_SLOTS; i++) {
         c->resident_code[i].lsa = s->resident_code[i].lsa;
         c->resident_code[i].size = s->resident_code[i].size;
         c->resident_code[i].source_ea = s->resident_code[i].source_ea;
         c->resident_code[i].image_id = s->resident_code[i].image_id;
         c->resident_code[i].reloc = s->resident_code[i].reloc;
     }
+    c->slot_gen++;   /* (jw3) the API memo's key (spu_context.api_*) */
     c->list_stall_mask = s->list_stall_mask; c->list_stall_stat = s->list_stall_stat;
     memcpy(c->list_stall_elem_lsa, s->list_stall_elem_lsa, sizeof s->list_stall_elem_lsa);
     memcpy(c->list_stall_remaining, s->list_stall_remaining, sizeof s->list_stall_remaining);
@@ -413,6 +430,7 @@ static void jr_rec_end(jr_tls* t, spu_context* ctx, int ovl, uint32_t entry, uin
 {
     if (t->overflow) { __atomic_add_fetch(&s_overflow, 1, __ATOMIC_RELAXED); return; }
     jr_capture(ctx, &t->st1);
+    if (t->detached) t->st1.host_depth = t->st0.host_depth;   /* where the wrapper would have ended */
     /* end local store: the 16-byte lines that differ from the start */
     uint32_t n_lines = 0;
     for (uint32_t a = 0; a < SPU_LS_SIZE; a += 16)
@@ -447,45 +465,8 @@ static void jr_rec_end(jr_tls* t, spu_context* ctx, int ovl, uint32_t entry, uin
 /* ------------------------------------------------------------------------- */
 /* Statistics                                                                */
 /* ------------------------------------------------------------------------- */
-/* (2026-12-13) per SPURS workload (wklCurrentId, LS 0x1DC) and job entry: which jobs make up the workloads
- * the PPU waits for (wws_runner_inf1.c PS3_JOBS1_WAITSTAT). One line per busy (wid, entry) since the last print. */
-#define JW_N 128
-static struct { uint32_t key; volatile long long calls, ns, max_ns; } s_jw[JW_N];
-static void jw_add(uint32_t wid, uint32_t pc, long long ns)
-{
-    const uint32_t key = (wid & 0xFFu) << 24 | (pc & 0x3FFFFu) | 0x800000u;
-    for (int i = 0; i < JW_N; i++) {
-        uint32_t k = __atomic_load_n(&s_jw[i].key, __ATOMIC_ACQUIRE);
-        if (!k && __atomic_compare_exchange_n(&s_jw[i].key, &k, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) k = key;
-        if (k != key) continue;
-        __atomic_add_fetch(&s_jw[i].calls, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&s_jw[i].ns, ns, __ATOMIC_RELAXED);
-        if (ns > s_jw[i].max_ns) s_jw[i].max_ns = ns;
-        return;
-    }
-}
-static void jw_print(double sec)
-{
-    for (int w = 0; w < 17; w++) {
-        long long tot = 0, n = 0;
-        for (int i = 0; i < JW_N; i++) if (s_jw[i].key && (int)(s_jw[i].key >> 24) == w) { tot += s_jw[i].ns; n += s_jw[i].calls; }
-        if (!n) continue;
-        fprintf(stderr, "[jobstat-wid] wid %2d: %7lld jobs, %7.1f ms/s of SPU time:", w, n, tot / 1e6 / sec);
-        for (int i = 0; i < JW_N; i++) {
-            if (!s_jw[i].key || (int)(s_jw[i].key >> 24) != w) continue;
-            const long long c = __atomic_exchange_n(&s_jw[i].calls, 0, __ATOMIC_RELAXED);
-            const long long t = __atomic_exchange_n(&s_jw[i].ns, 0, __ATOMIC_RELAXED);
-            const long long m = __atomic_exchange_n(&s_jw[i].max_ns, 0, __ATOMIC_RELAXED);
-            if (c) fprintf(stderr, " | entry 0x%05X %lld jobs %.1f ms/s avg %.0f us max %.0f us",
-                           s_jw[i].key & 0x3FFFFu, c, t / 1e6 / sec, t / 1e3 / c, m / 1e3);
-        }
-        fprintf(stderr, "\n");
-    }
-}
-
 static void jr_stat_print(uint64_t now_ms)
 {
-    { static uint64_t last; jw_print(last && now_ms > last ? (now_ms - last) / 1000.0 : (double)s_stat_sec); last = now_ms; }
     char path[1200];
     FILE* f = NULL;
     if (s_dir[0]) { snprintf(path, sizeof path, "%s" JR_SEP_S "jobstat.tsv", s_dir); f = fopen(path, "w"); }
@@ -493,6 +474,7 @@ static void jr_stat_print(uint64_t now_ms)
     for (int i = 0; i < JR_MAX_OVL; i++) tot_ns += s_ns[i];
     fprintf(stderr, "[jobstat] t=%.1fs job calls since start (ovl calls host_ms share%% avg_us max_us rec):",
             now_ms / 1000.0);
+    if (s_detached) fprintf(stderr, " (%ld finished without their wrapper)", s_detached);
     if (f) fprintf(f, "t_s\t%.1f\nrec_ms\t%.1f\naborted\t%ld\noverflow\t%ld\n"
                       "ovl\tcalls\thost_ms\tshare_pct\tavg_us\tmax_us\trecorded\n",
                    now_ms / 1000.0, s_rec_ns / 1e6, s_aborted, s_overflow);
@@ -510,38 +492,69 @@ static void jr_stat_print(uint64_t now_ms)
 /* ------------------------------------------------------------------------- */
 /* The job call                                                              */
 /* ------------------------------------------------------------------------- */
-static int jr_abi_env(void) { static int v = -1; if (v < 0) { const char* e = getenv("PS3_JOBREC_ABI"); v = e && e[0] == '1'; } return v; }
 static void jr_call_job(spu_context* ctx, uint32_t ret)
 {
     spu_indirect_branch(ctx);     /* the job's entry (this hook passes: t->active) */
     spu_drain_call(ctx, ret);     /* ... and on until it returns to the job manager */
 }
 
+/* The open job is back at the job manager: its span, its recording, its statistics. */
+static void jr_job_end(jr_tls* t, spu_context* ctx)
+{
+    const uint64_t q1 = jr_qpc();
+    const uint64_t ns = jr_ns(q1 - t->q0);
+    const int ovl = t->ovl;
+    if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
+        ps3_ft_span(PS3_FT_SPU_JOB, ctx->spu_id, (uint32_t)ovl, t->entry, jr_ns(t->q0), jr_ns(q1));
+    if (t->recording && t->active) {
+        const uint64_t w0 = jr_qpc();
+        jr_rec_end(t, ctx, ovl, t->entry, ns, t->now_ms);
+        __atomic_add_fetch(&s_rec_ns, (long long)(jr_ns(jr_qpc() - w0) + t->begin_ns), __ATOMIC_RELAXED);
+    }
+    if (t->detached) __atomic_add_fetch(&s_detached, 1, __ATOMIC_RELAXED);
+    t->active = 0; t->recording = 0; t->detached = 0;
+    __atomic_add_fetch(&s_calls[ovl], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_ns[ovl], (long long)ns, __ATOMIC_RELAXED);
+    if ((long long)ns > s_max_ns[ovl]) s_max_ns[ovl] = (long long)ns;
+    const long long last = s_last_stat_ms;
+    if (t->now_ms - (uint64_t)last >= (uint64_t)s_stat_sec * 1000u &&
+        __atomic_compare_exchange_n(&s_last_stat_ms, (long long*)&last, (long long)t->now_ms, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        jr_stat_print(t->now_ms);
+}
+
+/* A detached job branches to the job manager's return address: that is its end. In the game the branch then goes on as
+ * any other (0); a replay stops there (1: nothing is queued, so the driver returns). */
+static int jr_detached_end(jr_tls* t, spu_context* ctx)
+{
+    if (!t->replaying) { jr_job_end(t, ctx); return 0; }
+    ctx->host_depth = t->f->st0->host_depth;
+    t->detached = 0;
+    t->done = 1;
+    return 1;
+}
+
 int spu_jobrec_job_call(spu_context* ctx)
 {
     const int mode = g_spu_jobrec_mode;
-    if (mode & SPU_JOBREC_REPLAY) {
-        /* (regions) An interrupted job comes back on the frames above its interrupted ones: its return dispatches to the job
-         * manager from there instead of coming back to jr_call_job. All its operations done, the manager's link and stack
-         * pointer back: that is the end of the job (the compare below judges it as any other). */
-        jr_tls* t = t_jr;
-        if (t && t->active && t->replaying && t->ctx == ctx && t->f && !ctx->irq_saved && jr_abi_env() &&
-            (ctx->pc & SPU_LS_MASK) == t->f->h->ret_pc &&
-            t->cur[0] == t->f->ns[0] && t->cur[1] == t->f->ns[1] &&
-            ctx->gpr[1]._u32[0] == t->f->gpr0[1]._u32[0]) {
-            t->done = 2; ctx->host_depth = t->f->st1->host_depth;
-            spu_halt(ctx);
-        }
-        return 0;
-    }
-    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS))) return 0;
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    { jr_tls* o = t_jr;
+      if (o && o->detached && o->active && o->ctx == ctx && !ctx->irq_saved &&
+          pc == (o->replaying ? o->f->h->ret_pc : s_ret_pc))
+          return jr_detached_end(o, ctx); }
+    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS))) return 0;
     if ((ctx->gpr[0]._u32[0] & SPU_LS_MASK) != s_ret_pc || ctx->resident_ovl < 200 ||
         ctx->resident_ovl >= JR_MAX_OVL || pc < 0x4000u)
         return 0;
     /* an iret dispatch (irq_saved until its restore) is never a job call */
     if (ctx->irq_saved || ctx->ls != ctx->ls_store || ctx->tramp_fn) return 0;
     jr_tls* t = jr_tls_get();
+    if (t->active && t->detached && (t->ctx != ctx || t->ovl != ctx->resident_ovl || t->entry == pc)) {
+        /* the next job while a detached one is open: its end was not seen (the job manager took it back in
+         * interpreted code, or the SPU was given to another workload). Its depth says nothing: it runs at 0. */
+        __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
+        t->active = 0; t->recording = 0; t->detached = 0;
+    }
     if (t->active) {
         if (t->ctx != ctx) { __atomic_add_fetch(&s_skipped_nested, 1, __ATOMIC_RELAXED); return 0; }
         /* An indirect branch inside the open job (a job may branch through a
@@ -566,38 +579,25 @@ int spu_jobrec_job_call(spu_context* ctx)
         }
     }
     t->active = 1; t->ctx = ctx; t->recording = rec; t->replaying = 0; t->depth0 = ctx->host_depth; t->skip = 0;
-    uint64_t r0 = 0, r1 = 0;
-    if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
-    const uint64_t q0 = jr_qpc();
-    jr_call_job(ctx, s_ret_pc);
-    const uint64_t q1 = jr_qpc();
-    const uint64_t ns = jr_ns(q1 - q0);
-    if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
-        ps3_ft_span(PS3_FT_SPU_JOB, ctx->spu_id, (uint32_t)ovl, pc, jr_ns(q0), jr_ns(q1));
-    if (rec && t->active) {
-        const uint64_t w0 = jr_qpc();
-        jr_rec_end(t, ctx, ovl, pc, ns, now_ms);
-        __atomic_add_fetch(&s_rec_ns, (long long)jr_ns(jr_qpc() - w0 + (r1 - r0)), __ATOMIC_RELAXED);
-    }
-    t->active = 0; t->recording = 0;
-    __atomic_add_fetch(&s_calls[ovl], 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&s_ns[ovl], (long long)ns, __ATOMIC_RELAXED);
-    {   const uint8_t* w = ctx->ls + 0x1DC;
-        jw_add((uint32_t)w[0] << 24 | (uint32_t)w[1] << 16 | (uint32_t)w[2] << 8 | w[3], pc, (long long)ns); }
-    if ((long long)ns > s_max_ns[ovl]) s_max_ns[ovl] = (long long)ns;
-    const long long last = s_last_stat_ms;
-    if (now_ms - (uint64_t)last >= (uint64_t)s_stat_sec * 1000u &&
-        __atomic_compare_exchange_n(&s_last_stat_ms, (long long*)&last, (long long)now_ms, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        jr_stat_print(now_ms);
+    t->detached = 0; t->ovl = ovl; t->entry = pc; t->now_ms = now_ms; t->begin_ns = 0;
+    if (rec) { const uint64_t r0 = jr_qpc(); jr_rec_begin(t, ctx); t->begin_ns = jr_ns(jr_qpc() - r0); }
+    t->q0 = jr_qpc();
+    jr_call_job(ctx, s_ret_pc);   /* a restart inside it does not come back here: jr_detached_end */
+    jr_job_end(t, ctx);
     return 1;
 }
 
-void spu_jobrec_unwound(spu_context* ctx)
+/* A restart (spu_restart_dispatch, a stack-reset entry) drops the host frames and runs the guest on from the driver at
+ * depth 0. The job itself is not over: its state is all in the context, so it stays open, still recorded, and ends when
+ * it branches to the job manager's return address (every return at depth 0 is an indirect branch, which this file sees).
+ * Without this, a job that is restarted on every call never had an end: no span, no recording, no statistics. */
+void spu_jobrec_unwound(spu_context* ctx, int restarted)
 {
     jr_tls* t = t_jr;
     if (t && t->active && t->ctx == ctx) {
         t->skip = 0;   /* an unwind out of a bypassed call (a stop that exits) */
+        if (restarted) { t->detached = 1; t->depth0 = 0; return; }
+        t->detached = 0;
         if (t->recording) __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
         if (!t->replaying) t->active = 0;
     }
@@ -607,6 +607,45 @@ void spu_jobrec_unwound(spu_context* ctx)
 /* Replay: matching                                                          */
 /* ------------------------------------------------------------------------- */
 static __attribute__((noreturn)) void jr_fail(jr_tls* t, const char* fmt, ...);
+
+/* (native/spu, 2026-12-10) the "same output, not same bytes" rule for natives that do their float math the PC's way:
+ * a differing big-endian word passes when both are floats (exponent 1..254, or a zero) of the same sign within
+ * PS3_JOBREPLAY_FTOL units in the last place, or (PS3_JOBREPLAY_FABS_NANO, x 1e-9) that close in value (values near
+ * zero). Both 0 by default: every byte exact. Used by the native pass's PUT check and, for the lifted job with
+ * plain-C natives inside (job 218's ops), its PUTs and its end local store. */
+static int s_jr_ftol = -1;
+static double s_jr_fabs;
+static int jr_tol_on(void)
+{
+    if (s_jr_ftol < 0) {
+        const char* t = getenv("PS3_JOBREPLAY_FABS_NANO");
+        s_jr_fabs = t ? atoi(t) * 1e-9 : 0.0;
+        t = getenv("PS3_JOBREPLAY_FTOL");
+        const int v = t ? atoi(t) : 0;
+        s_jr_ftol = v > 0 ? v : 0;
+    }
+    return s_jr_ftol > 0 || s_jr_fabs > 0.0;
+}
+static int jr_word_close(const uint8_t* p, const uint8_t* q)
+{
+    const uint32_t a = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    const uint32_t b = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+    if (a == b) return 1;
+    const uint32_t ea = (a >> 23) & 255u, eb = (b >> 23) & 255u;
+    if (!(((a << 1) == 0 || (ea && ea != 255u)) && ((b << 1) == 0 || (eb && eb != 255u)))) return 0;
+    if ((a >> 31) == (b >> 31) && (a > b ? a - b : b - a) <= (uint32_t)s_jr_ftol) return 1;
+    float fa, fb; memcpy(&fa, &a, 4); memcpy(&fb, &b, 4);
+    const double d = (double)fa - (double)fb;
+    return (d < 0 ? -d : d) <= s_jr_fabs;
+}
+/* the 16-byte LS lines at a (a multiple of 16) the same within the tolerance */
+static int jr_line_close(const uint8_t* p, const uint8_t* q)
+{
+    if (!memcmp(p, q, 16)) return 1;
+    if (!jr_tol_on()) return 0;
+    for (int w = 0; w < 16; w += 4) if (!jr_word_close(p + w, q + w)) return 0;
+    return 1;
+}
 
 static void jr_vfail(jr_tls* t, const char* fmt, va_list ap)
 {
@@ -631,13 +670,8 @@ static const jr_ev* jr_next(jr_tls* t, int type, uint32_t ch)
 {
     const int s = t->ctx->irq_saved ? 1 : 0;
     if (t->cur[s] >= t->f->ns[s])
-    {
-        const spu_context* c_ = t->ctx; char tr[256]; int k_ = 0; tr[0] = 0;   /* the last dispatches, newest first */
-        for (uint32_t i_ = 0; i_ < 14u && i_ < c_->depth_ring_n; i_++) k_ += snprintf(tr + k_, sizeof tr - (size_t)k_, " %X", c_->depth_ring[(c_->depth_ring_n - 1u - i_) % 24u]);
-        jr_fail(t, "extra %s ch/cmd 0x%X: the recording's stream %d has no more operations (r0 %X r1 %X ev %X mask %X inten %d depth %d/%d ring%s)",
-                s_ev_name[type], ch, s, c_->gpr[0]._u32[0], c_->gpr[1]._u32[0], (unsigned)spu_ev_get(c_), (unsigned)c_->event_mask,
-                (int)c_->int_enable, (int)c_->host_depth, (int)t->depth0, tr);
-    }
+        jr_fail(t, "extra %s ch/cmd 0x%X: the recording's stream %d has no more operations",
+                s_ev_name[type], ch, s);
     const jr_ev* e = &t->f->ev[t->f->sidx[s][t->cur[s]]];
     if (e->type != type || e->ch != ch)
         jr_fail(t, "operation differs: replay %s 0x%X, recording %s 0x%X (a=0x%X b=0x%X)",
@@ -661,15 +695,6 @@ static int jr_served_rchcnt(uint32_t ch)
  * the rest (lock-line reservation lost) arrive from other processors. */
 #define JR_EV_INTERNAL 0x3u
 
-/* PS3_JOBREPLAY_API=native, pass 2: an API call the native runner answers with the lifted policy module itself
- * (wws_native.c api_lifted). Its own operations differ from the recorded ones where the pipelined module also
- * worked on the NEXT job (claims, command loads): they run unchecked, and its GETs are served from the GETs the
- * lifted call of pass 1 made (same EA and size), so the job sees the same data. */
-static SPU_THREAD_LOCAL int t_api_loose;
-void spu_jobrec_api_loose(spu_context* ctx, int on);
-typedef struct { uint32_t c0[2], c1[2]; } jr_api_call_range;
-static jr_api_call_range jr_api_cur_range(void);
-
 /* ------------------------------------------------------------------------- */
 /* The hooks                                                                 */
 /* ------------------------------------------------------------------------- */
@@ -677,7 +702,6 @@ int spu_jobrec_rdch(spu_context* ctx, uint32_t ch, uint32_t* out)
 {
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
-    if (t_api_loose) return 0;
     if (t->skip & JR_SKIP_RDCH) { t->skip &= ~(unsigned)JR_SKIP_RDCH; return 0; }   /* the recorder's own call */
     if (t->recording) {
         const uint32_t v = spu_rdch_raw(ctx, ch);
@@ -699,10 +723,7 @@ int spu_jobrec_rdch(spu_context* ctx, uint32_t ch, uint32_t* out)
         return 1;
     }
     const uint32_t v = spu_rdch_raw(ctx, ch);
-    /* the job manager's tag helper drains the old tag status first (LS 0x2330) and drops it; which mask that is depends on
-     * where the last interrupt was taken (regions: another block) */
-    if (v != e->a && !(jr_abi_env() && ch == MFC_RdTagStat && ((ctx->pc & SPU_LS_MASK) == 0x2330u || (ctx->pc & SPU_LS_MASK) == 0x2DB8u)))
-        jr_fail(t, "rdch ch%u = 0x%08X, recording 0x%08X", ch, v, e->a);
+    if (v != e->a) jr_fail(t, "rdch ch%u = 0x%08X, recording 0x%08X", ch, v, e->a);
     *out = v;
     return 1;
 }
@@ -711,7 +732,6 @@ int spu_jobrec_rchcnt(spu_context* ctx, uint32_t ch, uint32_t* out)
 {
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
-    if (t_api_loose) return 0;
     if (t->skip & JR_SKIP_RCHCNT) { t->skip &= ~(unsigned)JR_SKIP_RCHCNT; return 0; }   /* the recorder's own call */
     if (t->recording) {
         const uint32_t v = spu_rchcnt_raw(ctx, ch);
@@ -742,7 +762,6 @@ int spu_jobrec_wrch(spu_context* ctx, uint32_t ch, uint32_t v)
 {
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
-    if (t_api_loose) return 0;
     if (t->skip & JR_SKIP_WRCH) { t->skip &= ~(unsigned)JR_SKIP_WRCH; return 0; }   /* the recorder's own call */
     if (t->recording) {
         jr_ev* e = jr_push(t, EV_WRCH, ch, NULL, 0);
@@ -791,21 +810,6 @@ int spu_jobrec_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, u
         if (e) { e->a = lsa; e->b = (uint32_t)ea; e->c = size; e->d = (uint32_t)*rc; }
         return 1;
     }
-    if (t_api_loose) {
-        *rc = 0;
-        if (!mfc_is_get(cmd)) return 1;                /* the lifted call's PUTs: the next job's claim */
-        const jr_api_call_range r = jr_api_cur_range();
-        for (int st = 0; st < 2; st++)
-            for (uint32_t q = r.c0[st]; q < r.c1[st]; q++) {
-                const jr_ev* g = &t->f->ev[t->f->sidx[st][q]];
-                if (g->type != EV_DMA || !mfc_is_get(g->ch) || g->b != (uint32_t)ea || g->c != size || !g->len) continue;
-                memcpy(ctx->ls + l, t->f->data + g->off, g->len < n ? g->len : n);
-                spu_overlay_note_get(ctx, (uint32_t)ea, ctx->ls + l, size);
-                return 1;
-            }
-        jr_fail(t, "native API (lifted call): GET ea=0x%08X size=0x%X that the recorded call never made", (uint32_t)ea, size);
-        return 1;
-    }
     const jr_ev* e = jr_next(t, EV_DMA, cmd & 0xFFFF);
     if (e->a != lsa || e->b != (uint32_t)ea || e->c != size)
         jr_fail(t, "DMA cmd 0x%X request lsa=0x%05X ea=0x%08X size=0x%X, recording lsa=0x%05X ea=0x%08X size=0x%X",
@@ -815,9 +819,12 @@ int spu_jobrec_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, u
         const uint8_t* rec = t->f->data + e->off;
         if (e->len != n) jr_fail(t, "PUT size %u, recording %u", n, e->len);
         for (uint32_t i = 0; i < n; i++)
-            if (ctx->ls[l + i] != rec[i])
-                jr_fail(t, "PUT ea=0x%08X size=0x%X: byte +0x%X (LS 0x%05X) is %02X, recording %02X",
-                        (uint32_t)ea, size, i, l + i, ctx->ls[l + i], rec[i]);
+            if (ctx->ls[l + i] != rec[i] &&
+                !(jr_tol_on() && (i & ~3u) + 4 <= n && jr_word_close(ctx->ls + l + (i & ~3u), rec + (i & ~3u))))
+                jr_fail(t, "PUT ea=0x%08X size=0x%X: byte +0x%X (LS 0x%05X) is %02X, recording %02X (word %02X%02X%02X%02X, recording %02X%02X%02X%02X)",
+                        (uint32_t)ea, size, i, l + i, ctx->ls[l + i], rec[i], ctx->ls[l + (i & ~3u)], ctx->ls[l + (i & ~3u) + 1],
+                        ctx->ls[l + (i & ~3u) + 2], ctx->ls[l + (i & ~3u) + 3], rec[i & ~3u], rec[(i & ~3u) + 1], rec[(i & ~3u) + 2],
+                        rec[(i & ~3u) + 3]);
     } else if (e->len) {
         memcpy(ctx->ls + l, t->f->data + e->off, e->len);
         if (mfc_is_get(cmd))
@@ -838,7 +845,6 @@ int spu_jobrec_atomic(spu_context* ctx, uint32_t cmd, int* handled)
     if (!t) return 0;
     if (t->skip & JR_SKIP_ATOM) { t->skip &= ~(unsigned)JR_SKIP_ATOM; return 0; }   /* the recorder's own call */
     if (!jr_is_atomic(cmd)) { *handled = 0; return 1; }
-    if (t_api_loose) { jr_fail(t, "native API (lifted call): atomic cmd 0x%X", cmd); *handled = 1; return 1; }
     const uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK & ~127u;
     const uint32_t lin = ctx->mfc_lsa & SPU_LS_MASK;
     const uint32_t ea = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
@@ -1011,7 +1017,7 @@ static const jr_field s_end_fields[] = {
 /* lifted code's channel operations: it reads the job's inputs from guest memory and PUTs through the  */
 /* MFC engine. So, in a replay:                                                                        */
 /*  - spu_native_dead_ls(lo, hi): the native declares local-store ranges that are dead after it; the   */
-/*    end-of-job local-store compare skips them.                                                       */
+/*    end-of-job local-store compare skips them, to the byte: a range may be one word of a quadword.    */
 /*  - spu_native_replay_begin(ctx): guest memory is primed from the recording (every recorded GET's    */
 /*    bytes at its EA, each atomic's line, the PUT targets committed) and held until the job ends.     */
 /*  - spu_native_replay_end(ctx, ran): if the native ran, the recorded operations from the point it    */
@@ -1034,7 +1040,6 @@ static SPU_THREAD_LOCAL unsigned t_chunks_n;
 void spu_native_dead_ls(uint32_t lo, uint32_t hi)
 {
     if (!(g_spu_jobrec_mode & SPU_JOBREC_REPLAY) || hi <= lo) return;
-    lo &= ~15u; hi = (hi + 15u) & ~15u;
     /* (deck-perf) a native called many times per job (job 218's clip sampler: ~8 calls from a recursive
      * walker, a scratch window at each stack depth) declares overlapping ranges: merged, not dropped */
     for (unsigned i = 0; i < t_dead_n; i++)
@@ -1049,11 +1054,30 @@ void spu_native_dead_ls(uint32_t lo, uint32_t hi)
 
 static SPU_THREAD_LOCAL struct { uint32_t lo, hi; } t_adead[JR_DEAD_MAX];   /* PS3_JOBREPLAY_API's pass 2 */
 static SPU_THREAD_LOCAL unsigned t_adead_n;
-static int jr_ls_dead(uint32_t a)
+/* the bytes of [lo, hi) in the 16-byte line at a: bit i = byte i */
+static uint32_t jr_line_bytes(uint32_t a, uint32_t lo, uint32_t hi)
 {
-    for (unsigned i = 0; i < t_dead_n; i++) if (a >= t_dead[i].lo && a < t_dead[i].hi) return 1;
-    for (unsigned i = 0; i < t_adead_n; i++) if (a >= t_adead[i].lo && a < t_adead[i].hi) return 1;
-    return 0;
+    if (hi <= a || lo >= a + 16u) return 0;
+    const uint32_t first = lo > a ? lo - a : 0, end = hi < a + 16u ? hi - a : 16u;
+    return (0xFFFFu >> (16u - end)) & (0xFFFFu << first);
+}
+/* the bytes of the line at a (a multiple of 16) that are declared dead: 0xFFFF = the whole line */
+static uint32_t jr_ls_dead(uint32_t a)
+{
+    uint32_t dead = 0;
+    for (unsigned i = 0; i < t_dead_n && dead != 0xFFFFu; i++) dead |= jr_line_bytes(a, t_dead[i].lo, t_dead[i].hi);
+    for (unsigned i = 0; i < t_adead_n && dead != 0xFFFFu; i++) dead |= jr_line_bytes(a, t_adead[i].lo, t_adead[i].hi);
+    return dead;
+}
+/* the line at a of two local stores the same, the bytes declared dead left out */
+static int jr_live_close(const uint8_t* ls, const uint8_t* rec, uint32_t a)
+{
+    if (!memcmp(ls + a, rec + a, 16)) return 1;
+    const uint32_t dead = jr_ls_dead(a);
+    if (dead == 0xFFFFu) return 1;
+    uint8_t live[16];
+    for (int i = 0; i < 16; i++) live[i] = (dead >> i) & 1u ? rec[a + i] : ls[a + i];
+    return jr_line_close(live, rec + a);
 }
 
 static void jr_commit(uint32_t ea, uint32_t size)
@@ -1310,26 +1334,14 @@ static void jr_guest_release(jr_tls* t)
 /* next job), r1, r3, r80..r127, pc, status.                                 */
 /* ------------------------------------------------------------------------- */
 static int s_api_native;
-#define JR_API_N 9
-#include "../../libs/spurs/wws_native.h"
-#define s_api_pc (wws_pm()->api)   /* the policy module's API table (inFamous 2 or 1) */
+#define JR_API_N WWS_API_N
+#define s_api_pc (g_wws_pm.api)          /* the title's policy module: wws_native.h */
 typedef void (*jr_spu_fn)(spu_context*);
 static jr_spu_fn s_api_lifted[JR_API_N];
 typedef struct jr_api_call { uint32_t pc, r1; u128 in[4]; uint32_t c0[2], c1[2]; u128 r3; } jr_api_call;
 #define JR_API_MAX 128
 static SPU_THREAD_LOCAL jr_api_call t_api[JR_API_MAX];
 static SPU_THREAD_LOCAL int t_api_n, t_api_i, t_api_pass, t_api_over;
-static jr_api_call_range jr_api_cur_range(void)
-{
-    jr_api_call_range r; memset(&r, 0, sizeof r);
-    if (t_api_i < t_api_n) { memcpy(r.c0, t_api[t_api_i].c0, sizeof r.c0); memcpy(r.c1, t_api[t_api_i].c1, sizeof r.c1); }
-    return r;
-}
-void spu_jobrec_api_loose(spu_context* ctx, int on)
-{
-    jr_tls* t = jr_on(ctx);
-    t_api_loose = (on && t && t->replaying && t_api_pass == 2) ? 1 : 0;
-}
 extern jr_spu_fn spu_replace_function(int image_id, uint32_t addr, jr_spu_fn fn);
 
 static void jr_api_wrap(spu_context* ctx)
@@ -1357,7 +1369,7 @@ static void jr_api_wrap(spu_context* ctx)
 static void jr_api_install(void)
 {
     for (int k = 0; k < JR_API_N; k++) {
-        s_api_lifted[k] = spu_replace_function(wws_pm()->pm_image, s_api_pc[k], jr_api_wrap);
+        s_api_lifted[k] = spu_replace_function(g_wws_pm.image, s_api_pc[k], jr_api_wrap);
         if (!s_api_lifted[k]) {
             fprintf(stderr, "[jobreplay] PS3_JOBREPLAY_API=native: the lifted job manager has no function at 0x%X\n", s_api_pc[k]);
             exit(2);
@@ -1382,7 +1394,8 @@ void spu_jobrec_api_note(spu_context* ctx, uint32_t api_pc, int exit)
         if (a->pc != api_pc) jr_fail(t, "native API: call %d is of 0x%X, the lifted job manager got 0x%X", t_api_i, api_pc, a->pc);
         /* the argument words each call reads (the volatile registers between calls are the API's
          * scratch: the lifted calls leave their link registers in r4/r5) */
-        const unsigned args = api_pc == wws_pm()->api[1] ? 0xE : api_pc == wws_pm()->api[2] ? 0x3 : api_pc == wws_pm()->api[4] ? 0x1 : 0;
+        const unsigned args = api_pc == s_api_pc[WWS_API_BUFFER] ? 0xE : api_pc == s_api_pc[WWS_API_BUFFERS] ? 0x3 :
+                              api_pc == s_api_pc[WWS_API_FREETAG] ? 0x1 : 0;
         for (int i = 0; i < 4; i++)
             if ((args >> i) & 1 && ctx->gpr[3 + i]._u32[0] != a->in[i]._u32[0])
                 jr_fail(t, "native API: call %d of 0x%X: r%d = %08X, with the lifted API %08X",
@@ -1401,14 +1414,44 @@ void spu_jobrec_api_note(spu_context* ctx, uint32_t api_pc, int exit)
      * answers nothing (r3 is whatever the module's command execution left there) and LoadNextJob's r3
      * is the load state after the module's claim of the NEXT job ("none" from the runner, which never
      * claims inside a job): the job continues with the recorded value. */
-    const int full = api_pc == wws_pm()->api[1] || api_pc == wws_pm()->api[2];
-    if (api_pc != wws_pm()->api[1] && api_pc != wws_pm()->api[2] && api_pc != wws_pm()->api[3]) ctx->gpr[3] = a->r3;
+    const int full = api_pc == s_api_pc[WWS_API_BUFFER] || api_pc == s_api_pc[WWS_API_BUFFERS];
+    if (api_pc == s_api_pc[WWS_API_FREETAG] || api_pc == s_api_pc[WWS_API_LOADNEXT]) ctx->gpr[3] = a->r3;
     if (full ? memcmp(&ctx->gpr[3], &a->r3, 16) != 0 : ctx->gpr[3]._u32[0] != a->r3._u32[0])
         jr_fail(t, "native API: call %d of 0x%X answered r3 = %08X %08X %08X %08X, the lifted API %08X %08X %08X %08X",
                 t_api_i - 1, api_pc, ctx->gpr[3]._u32[0], ctx->gpr[3]._u32[1], ctx->gpr[3]._u32[2], ctx->gpr[3]._u32[3],
                 a->r3._u32[0], a->r3._u32[1], a->r3._u32[2], a->r3._u32[3]);
     if (!full) ctx->gpr[3] = a->r3;                  /* AllocTag's other words: the mask's unused lanes */
     t->cur[0] = a->c1[0]; t->cur[1] = a->c1[1];     /* the lifted API's own operations: not the job's */
+}
+
+/* ExecuteCommands and FreeLogicalBuffer(s) in pass 2: the module's own function answers again, on the tables the C API
+ * has kept so far (they are the same local store), because their loads are operations of the recording and belong to the
+ * job. So the replay shows that the C API's tables carry such a call; the C versions of these three themselves are
+ * compared with the module's by PS3_NATIVE_JOBS_VERIFY=1. */
+static SPU_THREAD_LOCAL struct { int image, policy; unsigned char code[sizeof ((spu_context*)0)->resident_code]; } t_api_pm;
+int spu_jobrec_api_lifted(spu_context* ctx, uint32_t api_pc)
+{
+    jr_tls* t = jr_on(ctx);
+    if (!t || !t->replaying || t_api_pass != 2) return 0;
+    int k = 0;
+    while (k < JR_API_N && s_api_pc[k] != api_pc) k++;
+    if (k == JR_API_N || t_api_i >= t_api_n || t_api[t_api_i].pc != api_pc)
+        jr_fail(t, "native API: call of 0x%X where the lifted job manager got another", api_pc);
+    const uint32_t ret = ctx->gpr[0]._u32[0];
+    const int image = ctx->image_id, policy = ctx->policy_mode;
+    unsigned char code[sizeof ctx->resident_code];
+    memcpy(code, ctx->resident_code, sizeof code);
+    memcpy(ctx->resident_code, t_api_pm.code, sizeof code);
+    ctx->image_id = t_api_pm.image; ctx->policy_mode = t_api_pm.policy; ctx->ib_gen++; ctx->slot_gen++;
+    ctx->pc = api_pc;
+    s_api_lifted[k](ctx);
+    if (ctx->tramp_fn) spu_drain_call(ctx, ret);
+    memcpy(ctx->resident_code, code, sizeof code);
+    ctx->image_id = image; ctx->policy_mode = policy; ctx->ib_gen++; ctx->slot_gen++;
+    t->cur[1] = t_api[t_api_i++].c1[1];              /* its interrupt handler's operations: not the job's */
+    ctx->pc = ret;
+    if (ctx->host_depth == 0) ctx->tramp_fn = spu_indirect_branch;
+    return 1;
 }
 
 static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec_ls, char* why, size_t wn)
@@ -1418,7 +1461,11 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
     for (size_t i = 0; i < sizeof s_end_fields / sizeof s_end_fields[0]; i++) {
         const jr_field* d = &s_end_fields[i];
         if (d->dispatch && s_interp) continue;
-        if (jr_abi_env() && d->off == offsetof(jr_state, srr0)) continue;   /* where the last interrupt was taken */
+#if !PS3_TITLE_INF2
+        /* srr0 = where the job's last interrupt was taken. A native may take it elsewhere, and nobody sees it: no job reads
+         * the channel, and the handler's return follows an interrupt, which sets it (irq_saved is compared: none is open). */
+        if (g_spu_native_ran && d->off == offsetof(jr_state, srr0)) continue;
+#endif
         if (api2 && d->off != offsetof(jr_state, pc) && d->off != offsetof(jr_state, status) &&
             d->off != offsetof(jr_state, stop_code) && d->off != offsetof(jr_state, resident_ovl) &&
             d->off != offsetof(jr_state, int_enable) && d->off != offsetof(jr_state, irq_saved)) continue;
@@ -1442,8 +1489,13 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
      * registers r2, r4..r79 as the SPU ABI allows (no caller reads them), so only the
      * ABI-visible ones are compared -- the link, the stack pointer, r3, r80..r127. The
      * job's outputs (DMA, channels, atomics) and the local store are compared in full. */
-    const int s_abi = jr_abi_env();   /* 1: regions (spu_regions.py) leave dead volatile registers unset */
-    const int abi_only = g_spu_native_ran != 0 || api2 || s_abi;
+    const int abi_only = g_spu_native_ran != 0 || api2;
+#if !PS3_TITLE_INF2
+    /* An interrupt inside the job saves every register: r<n> at LS 0x3F9C0 + 16 n (the restore stub the job manager keeps
+     * at LS 0x3FEC0 loads them back from there), and nobody reads the slots again. Those of the volatile registers hold
+     * what a native may leave there, as the registers themselves. */
+    if (abi_only) { jr_dead_add(0x3F9E0, 0x3F9F0); jr_dead_add(0x3FA00, 0x3FEC0); }   /* r2, r4..r79 */
+#endif
     for (int r = 0; r < 128; r++)
         if (!(abi_only && (r == 2 || (r >= 4 && r < 80))) && memcmp(&ctx->gpr[r], &f->gpr1[r], 16)) {
             int nr = 0; for (int q = 0; q < 128; q++) nr += memcmp(&ctx->gpr[q], &f->gpr1[q], 16) != 0;
@@ -1453,18 +1505,16 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
             return 0;
         }
     int ls_diff = 0;
-    /* regions take a pending interrupt at another block: the frames of the manager's handler, above the job's own (as
-     * in the API pass below), hold other values of the interrupted code's registers */
-    if (s_abi && !t_adead_n) { jr_dead_add(0x3F9B0, SPU_LS_SIZE); jr_dead_add(0x1520, 0x1530); }   /* 0x1520: its save slot of r78 */
     if (t_dead_n || t_adead_n) {   /* a native ran / the API pass: the ranges declared dead are not compared */
         for (uint32_t a = 0; a < SPU_LS_SIZE && !ls_diff; a += 16)
-            if (!jr_ls_dead(a) && memcmp(ctx->ls + a, rec_ls + a, 16)) ls_diff = 1;
+            if (!jr_live_close(ctx->ls, rec_ls, a)) ls_diff = 1;
     } else ls_diff = memcmp(ctx->ls, rec_ls, SPU_LS_SIZE) != 0;
     if (ls_diff) {
         uint32_t first = 0, lines = 0;
         for (uint32_t a = 0; a < SPU_LS_SIZE; a += 16)
-            if (!jr_ls_dead(a) && memcmp(ctx->ls + a, rec_ls + a, 16)) { if (!lines) first = a; lines++; }
-        uint32_t k = first; while (ctx->ls[k] == rec_ls[k]) k++;
+            if (!jr_live_close(ctx->ls, rec_ls, a)) { if (!lines) first = a; lines++; }
+        const uint32_t dead = jr_ls_dead(first);
+        uint32_t k = first; while (k < first + 15 && (ctx->ls[k] == rec_ls[k] || ((dead >> (k - first)) & 1u))) k++;
         int n = snprintf(why, wn, "end local store: %u line(s) differ, first at LS 0x%05X; line 0x%05X replay/recording/start:",
                          lines, k, first);
         for (int row = 0; row < 3 && n < (int)wn - 60; row++) {
@@ -1485,7 +1535,7 @@ static void jr_replay_entry(spu_context* ctx)
     ctx->steps = t->f->st0->steps;
     ctx->drain_ret_pc = t->f->st0->drain_ret_pc;
     if (s_interp) {
-        spu_interp_run_until(ctx, ctx->pc, t->f->h->ret_pc); { extern void spu_pchist_write(void); spu_pchist_write(); }   /* SPU_INTERP_PCHIST */
+        spu_interp_run_until(ctx, ctx->pc, t->f->h->ret_pc);
         if ((ctx->pc & SPU_LS_MASK) != t->f->h->ret_pc || ctx->status != SPU_STATUS_RUNNING) return;
     } else {
         jr_call_job(ctx, t->f->h->ret_pc);
@@ -1508,16 +1558,35 @@ static void jr_replay_entry(spu_context* ctx)
 /* the stored value checked); every recorded PUT must be matched.            */
 /* PS3_JOBREPLAY_NATIVE=0: no native pass; PS3_JOBREPLAY_NATIVE_REPEAT=<n>:  */
 /* run each native n more times for its timing (best of them).               */
+/* Whole numbers are compared as they are. A float may be off by what the    */
+/* module states (wws_nmod.rel, .abs), and by PS3_JOBREPLAY_FTOL / _FABS_NANO.*/
+/* WWS_NMOD_ANY_SPLIT: not PUT by PUT, but what is in memory after the job.  */
+/* Other titles than inFAMOUS 2: any buffer set may hold the code, a set's   */
+/* load may be in any of its buffers, each line keeps its own order of       */
+/* atomics, and the module gets the SPU number of the recording.             */
 /* ------------------------------------------------------------------------- */
 #include "../../libs/spurs/wws_njob.h"
 static int s_nat_pass = -1, s_nat_repeat = 0;
 typedef struct jr_nsvc {
     const jr_file* f;
     struct jr_nrg { uint32_t lo, hi; } *rg; uint32_t nrg, caprg;   /* primed ranges, sorted and merged */
+    struct jr_nwas { uint32_t ea, size; size_t at; } *was; uint32_t nwas, capwas;   /* what lay there before, the latest last */
+    uint8_t* kept; size_t nkept, capkept;
     uint32_t put_i, atom_i;                                   /* stream-0 positions (indices into sidx[0]) */
+    struct { uint32_t line, at; } ln[32]; uint32_t nln;       /* (native/jsmall) line_update of a job that takes turns: per line, how far */
+    int turns;                                                /* .. this one does */
+    const wws_nmod* m;
+    wws_ndiff off_by;                                         /* how far its floats were off, within the limits */
+    struct jr_nmem { uint32_t ea; uint8_t has[128], mine[128], theirs[128], dc[128]; } *mem;     /* WWS_NMOD_ANY_SPLIT: has 1 = the native wrote it, 2 = the recording */
+    uint32_t nmem, capmem, *place;                            /* place: hash table of 4 * capmem, index + 1 */
     uint32_t nput, natom;
     int failed; char why[600];
     int timing;                                               /* a timing repeat: no checks, no failure text */
+    int shared, others;                                       /* wws_nmod.shared; other SPUs took part while this job was recorded */
+    int have_line; uint32_t line_ea; uint8_t line[128];       /* line_update: the counter's line as the native left it */
+    int any;                                                  /* WWS_NMOD_ANY_ORDER: PUTs paired by address and size */
+    int fpcode;                                               /* WWS_NMOD_FPCODE */
+    uint8_t* done; uint32_t capdone;                          /* .. the recorded ones paired so far, by stream-0 index */
 } jr_nsvc;
 static SPU_THREAD_LOCAL jr_nsvc t_nsvc;
 
@@ -1557,6 +1626,10 @@ static void jr_nprime(jr_nsvc* s, uint32_t ea, const uint8_t* src, uint32_t size
 {
     if (!size || ea < 0x10000u || (uint64_t)ea + size > 0xFFFFFFFFull) return;
     jr_commit(ea, size);
+    if (s->nwas == s->capwas) { s->capwas = s->capwas * 2 + 256; s->was = (struct jr_nwas*)realloc(s->was, (size_t)s->capwas * sizeof *s->was); }
+    if (s->nkept + size > s->capkept) { s->capkept = (s->nkept + size) * 2; s->kept = (uint8_t*)realloc(s->kept, s->capkept); }
+    s->was[s->nwas].ea = ea; s->was[s->nwas].size = size; s->was[s->nwas++].at = s->nkept;
+    memcpy(s->kept + s->nkept, vm_base + ea, size); s->nkept += size;
     memcpy(vm_base + ea, src, size);
     jr_nrange_add(s, ea, size);
 }
@@ -1569,11 +1642,134 @@ static const uint8_t* jr_nread(wws_njob* nj, uint32_t ea, uint32_t size)
     if (!lo || ea + size > s->rg[lo - 1].hi) return NULL;
     return vm_base + ea;
 }
+/* the first byte that counts as different, or size (the pointers belong to a word's start) */
+static uint32_t jr_ndiffer(jr_nsvc* s, const uint8_t* src, const uint8_t* rec, uint32_t size, const uint8_t* dc)
+{
+    /* (native/spu, 2026-12-09) PS3_JOBREPLAY_FTOL=<ulps>: the "same output, not same bytes" rule for natives that
+     * do their float math the PC's way: a differing 4-byte word (aligned to the PUT's start) passes when both are
+     * floats of the same sign within <ulps> units in the last place (0 = every byte exact, the default) */
+    for (uint32_t i = 0; i < size; i++) {
+        if (!PS3_TITLE_INF2) {                                /* its marks and limits */
+            i += wws_njob_differ(s->m, src + i, rec + i, size - i, dc ? dc + i : NULL, &s->off_by);
+            if (i >= size) return size;
+        } else if (src[i] == rec[i] || (dc && dc[i] && dc[i] != WWS_DC_HALF)) continue;
+        else if (dc && dc[i] == WWS_DC_HALF && jr_tol_on()) { /* a half float: one unit in its last place */
+            const uint32_t h = i & ~1u;
+            const int a = (src[h] << 8 | src[h + 1]), b = (rec[h] << 8 | rec[h + 1]);
+            if (!((a ^ b) & 0x8000) && abs(a - b) <= 1) { i = h + 1; continue; }
+        }
+        if (jr_tol_on() && (i & ~3u) + 4 <= size && jr_word_close(src + (i & ~3u), rec + (i & ~3u))) { i = (i & ~3u) + 3; continue; }
+        if (jr_tol_on() && s->fpcode && size >= 128 && size < 4096 && (i & ~3u) + 4 <= size) {   /* a constant in program code: its halves swapped */
+            const uint8_t *a = src + (i & ~3u), *b = rec + (i & ~3u);
+            const uint8_t x[4] = { a[2], a[3], a[0], a[1] }, y[4] = { b[2], b[3], b[0], b[1] };
+            if (jr_word_close(x, y)) { i = (i & ~3u) + 3; continue; }
+        }
+        return i;
+    }
+    return size;
+}
+/* the words around byte i, native / recording (a model's first look at what it got wrong) */
+static const char* jr_nwords(char ctx[200], const uint8_t* src, const uint8_t* rec, uint32_t size, uint32_t i, uint32_t* from)
+{
+    int cl = 0;
+    const uint32_t w0 = (i & ~3u) >= 8 ? (i & ~3u) - 8 : 0;
+    ctx[0] = 0;
+    for (uint32_t w = w0; w + 4 <= size && w < w0 + 20 && cl < 180; w += 4)
+        cl += snprintf(ctx + cl, 200 - (size_t)cl, " %02X%02X%02X%02X/%02X%02X%02X%02X", src[w], src[w + 1], src[w + 2],
+                       src[w + 3], rec[w], rec[w + 1], rec[w + 2], rec[w + 3]);
+    *from = w0;
+    return ctx;
+}
+/* ---- WWS_NMOD_ANY_SPLIT: both sides' PUTs laid over each other, 128 bytes at a time ---- */
+static struct jr_nmem* jr_nmem_at(jr_nsvc* s, uint32_t line)
+{
+    if (s->nmem == s->capmem) {
+        const uint32_t cap = s->capmem ? 2 * s->capmem : 256;
+        s->mem = (struct jr_nmem*)realloc(s->mem, (size_t)cap * sizeof *s->mem);
+        s->place = (uint32_t*)realloc(s->place, (size_t)cap * 4 * sizeof *s->place);
+        if (!s->mem || !s->place) { fprintf(stderr, "[jobreplay] out of memory\n"); abort(); }
+        s->capmem = cap;
+        memset(s->place, 0, (size_t)cap * 4 * sizeof *s->place);
+        for (uint32_t i = 0; i < s->nmem; i++) {
+            uint32_t h = (s->mem[i].ea >> 7) * 0x9E3779B1u;
+            while (s->place[h & (cap * 4 - 1)]) h++;
+            s->place[h & (cap * 4 - 1)] = i + 1;
+        }
+    }
+    uint32_t h = (line >> 7) * 0x9E3779B1u;
+    for (;; h++) {
+        uint32_t* const p = &s->place[h & (s->capmem * 4 - 1)];
+        if (!*p) {
+            memset(&s->mem[s->nmem], 0, sizeof *s->mem);
+            s->mem[s->nmem].ea = line;
+            *p = ++s->nmem;
+        }
+        if (s->mem[*p - 1].ea == line) return &s->mem[*p - 1];
+    }
+}
+static void jr_nmem_put(jr_nsvc* s, uint32_t ea, const uint8_t* src, uint32_t size, const uint8_t* dc, int who)
+{
+    for (uint32_t o = 0; o < size; ) {
+        const uint32_t at = (ea + o) & 127u, n = 128u - at < size - o ? 128u - at : size - o;
+        struct jr_nmem* const l = jr_nmem_at(s, (ea + o) & ~127u);
+        memcpy((who == 1 ? l->mine : l->theirs) + at, src + o, n);
+        for (uint32_t i = 0; i < n; i++) l->has[at + i] |= (uint8_t)who;
+        if (who == 1) { if (dc) memcpy(l->dc + at, dc + o, n); else memset(l->dc + at, 0, n); }
+        o += n;
+    }
+}
+static void jr_nmem_begin(jr_nsvc* s)
+{
+    if (s->capmem) memset(s->place, 0, (size_t)s->capmem * 4 * sizeof *s->place);
+    s->nmem = 0;
+}
+static void jr_nmem_end(jr_nsvc* s)
+{
+    const jr_file* f = s->f;
+    for (uint32_t i = 0; i < f->ns[0]; i++) {
+        const jr_ev* e = &f->ev[f->sidx[0][i]];
+        if (e->type == EV_DMA && mfc_is_put(e->ch) && e->len) jr_nmem_put(s, e->b, f->data + e->off, e->len, NULL, 2);
+    }
+    for (uint32_t k = 0; k < s->nmem && !s->failed; k++) {
+        struct jr_nmem* const l = &s->mem[k];
+        for (uint32_t i = 0; i < 128; i++) {
+            const int stale = l->dc[i] && l->dc[i] != WWS_DC_HALF && l->dc[i] != WWS_DC_FLOAT && l->dc[i] != WWS_DC_NEAR;
+            if (l->has[i] == 1 && !stale) { jr_nfail(s, "the native writes 0x%08X, the recording does not", l->ea + i); return; }
+            if (l->has[i] == 2) { jr_nfail(s, "the native does not write 0x%08X, the recording does (%02X)", l->ea + i, l->theirs[i]); return; }
+            if (l->has[i] != 3) l->mine[i] = l->theirs[i] = 0;
+        }
+        const uint32_t i = jr_ndiffer(s, l->mine, l->theirs, 128, l->dc);
+        if (i < 128) {
+            char ctx[200]; uint32_t w0;
+            jr_nwords(ctx, l->mine, l->theirs, 128, i, &w0);
+            jr_nfail(s, "after the job 0x%08X is %02X, in the recording %02X; words from 0x%08X native/recording:%s", l->ea + i, l->mine[i], l->theirs[i], l->ea + w0, ctx);
+        }
+    }
+}
 static void jr_nput(wws_njob* nj, uint32_t ea, const uint8_t* src, uint32_t size, const uint8_t* dc)
 {
     jr_nsvc* s = (jr_nsvc*)nj->svc;
     const jr_file* f = s->f;
     s->nput++;
+    if (s->m->flags & WWS_NMOD_ANY_SPLIT) { if (!s->timing) jr_nmem_put(s, ea, src, size, dc, 1); return; }
+    if (s->shared && s->others) {                             /* the label may be another SPU's: by address, if it is there */
+        for (uint32_t i = 0; i < f->ns[0] && !s->timing; i++) {
+            const jr_ev* e = &f->ev[f->sidx[0][i]];
+            if (e->type == EV_DMA && mfc_is_put(e->ch) && e->b == ea && (e->len != size || memcmp(src, f->data + e->off, size)))
+                jr_nfail(s, "native PUT #%u ea=0x%08X differs from the recording's", s->nput, ea);
+        }
+        return;
+    }
+    if (s->any) {                                             /* the first recorded PUT of that address and size not paired yet */
+        if (s->timing) return;
+        uint32_t at = 0;
+        for (; at < f->ns[0]; at++) {
+            const jr_ev* e = &f->ev[f->sidx[0][at]];
+            if (e->type == EV_DMA && mfc_is_put(e->ch) && e->b == ea && e->c == size && e->len == size && !s->done[at]) break;
+        }
+        if (at == f->ns[0]) { jr_nfail(s, "native PUT #%u ea=0x%08X size=0x%X: the recording has none like it left", s->nput, ea, size); return; }
+        s->done[at] = 1; s->put_i = at;
+    }
     while (s->put_i < f->ns[0]) {
         const jr_ev* e = &f->ev[f->sidx[0][s->put_i]];
         if (e->type == EV_DMA && mfc_is_put(e->ch)) break;
@@ -1587,11 +1783,49 @@ static void jr_nput(wws_njob* nj, uint32_t ea, const uint8_t* src, uint32_t size
         return;
     }
     const uint8_t* rec = f->data + e->off;
-    for (uint32_t i = 0; i < size; i++)
-        if (src[i] != rec[i] && !(dc && dc[i])) {
-            jr_nfail(s, "native PUT #%u ea=0x%08X size=0x%X: byte +0x%X is %02X, recording %02X", s->nput, ea, size, i, src[i], rec[i]);
+    const uint32_t i = jr_ndiffer(s, src, rec, size, dc);
+    if (i >= size) return;
+    char ctx[200]; uint32_t w0;
+    jr_nwords(ctx, src, rec, size, i, &w0);
+    jr_nfail(s, "native PUT #%u ea=0x%08X size=0x%X: byte +0x%X is %02X, recording %02X; words from +0x%X native/recording:%s",
+             s->nput, ea, size, i, src[i], rec[i], w0, ctx);
+}
+/* a read-modify-write of a line: the recording's next stored one of that line serves what it read, and is checked */
+static void jr_nline_rec(wws_njob* nj, uint32_t ea, void (*fn)(uint8_t* line, void* arg), void* arg)
+{
+    jr_nsvc* s = (jr_nsvc*)nj->svc;
+    const jr_file* f = s->f;
+    const uint32_t line = ea & ~127u;
+    uint8_t l[128] = { 0 };
+    s->natom++;
+    for (uint32_t i = s->atom_i; i < f->ns[0]; i++) {
+        const jr_ev* g = &f->ev[f->sidx[0][i]];
+        if (g->type != EV_ATOM || g->ch != MFC_GETLLAR_CMD || g->b != line) continue;
+        for (uint32_t k = i + 1; k < f->ns[0]; k++) {
+            const jr_ev* p = &f->ev[f->sidx[0][k]];
+            if (p->type != EV_ATOM || p->b != line || p->ch == MFC_GETLLAR_CMD) continue;
+            if (p->c != 0) break;                             /* that PUTLLC failed: the next GETLLAR */
+            memcpy(l, f->data + g->off + 128, 128);
+            fn(l, arg);
+            if (!s->timing && memcmp(l, f->data + p->off, 128)) jr_nfail(s, "native line update #%u on 0x%08X: not what the recording stored", s->natom, ea);
+            s->atom_i = k + 1;
             return;
         }
+    }
+    jr_nfail(s, "native line update #%u on 0x%08X: the recording has no stored atomic on that line", s->natom, ea);
+    fn(l, arg);
+}
+static void jr_nline_turn(wws_njob* nj, uint32_t ea, void (*fn)(uint8_t*, void*), void* arg);
+typedef struct { uint32_t o, v, old; int ran; } jr_nadd;
+static void jr_nadd_fn(uint8_t* l, void* av)
+{
+    jr_nadd* a = (jr_nadd*)av;
+    uint32_t be;
+    memcpy(&be, l + a->o, 4);
+    a->old = __builtin_bswap32(be);
+    be = __builtin_bswap32(a->old + a->v);
+    memcpy(l + a->o, &be, 4);
+    a->ran = 1;
 }
 static uint32_t jr_natomic(wws_njob* nj, uint32_t ea, uint32_t v)
 {
@@ -1599,6 +1833,12 @@ static uint32_t jr_natomic(wws_njob* nj, uint32_t ea, uint32_t v)
     const jr_file* f = s->f;
     const uint32_t line = ea & ~127u, o = ea & 127u & ~3u;
     s->natom++;
+    if (s->turns && !PS3_TITLE_INF2) {
+        jr_nadd a = { o, v, 0, 0 };
+        jr_nline_turn(nj, ea, jr_nadd_fn, &a);
+        if (!a.ran) jr_nfail(s, "native atomic add #%u on 0x%08X (+0x%X): the recording has no stored atomic left on that line", s->natom, ea, v);
+        return a.old;
+    }
     for (uint32_t i = s->atom_i; i < f->ns[0]; i++) {
         const jr_ev* g = &f->ev[f->sidx[0][i]];
         if (g->type != EV_ATOM || g->ch != MFC_GETLLAR_CMD || g->b != line) continue;
@@ -1620,7 +1860,107 @@ static uint32_t jr_natomic(wws_njob* nj, uint32_t ea, uint32_t v)
     jr_nfail(s, "native atomic add #%u on 0x%08X (+0x%X): the recording has no stored atomic on that line", s->natom, ea, v);
     return 0;
 }
+/* (native/jlight) a shared counter's line as the job found it: the read before its first store that went through (a job
+ * that lost every store did nothing: the last read), the event's index or ns */
+static uint32_t jr_nline_first(const jr_file* f)
+{
+    uint32_t last = f->ns[0];
+    for (uint32_t i = 0; i < f->ns[0]; i++) {
+        const jr_ev* g = &f->ev[f->sidx[0][i]];
+        if (g->type != EV_ATOM) continue;
+        if (g->ch == MFC_GETLLAR_CMD && g->len >= 256) last = i;
+        else if (g->ch == MFC_PUTLLC_CMD && g->c == 0 && last != f->ns[0]) return last;
+    }
+    return last;
+}
+static void jr_nline(wws_njob* nj, uint32_t ea, void (*fn)(uint8_t*, void*), void* arg)
+{
+    jr_nsvc* s = (jr_nsvc*)nj->svc;
+    const jr_file* f = s->f;
+    if (s->turns) { jr_nline_turn(nj, ea, fn, arg); return; }
+    if (!s->have_line || s->line_ea != (ea & ~127u)) {
+        const uint32_t i = jr_nline_first(f);
+        const jr_ev* g = i < f->ns[0] ? &f->ev[f->sidx[0][i]] : NULL;
+        if (g && g->b == (ea & ~127u)) memcpy(s->line, f->data + g->off + 128, 128);
+        else { jr_nfail(s, "native line update on 0x%08X: the recording never read that line", ea); memset(s->line, 0, 128); }
+        s->have_line = 1; s->line_ea = ea & ~127u;
+    }
+    fn(s->line, arg);
+}
+/* (native/jsmall) the line updates of a job that takes its turns as the SPU job does (module 223: segments from a shared
+ * queue, room in a ring): the line as the recording read it before its next store that went through; the line must leave fn
+ * as that store wrote it. After the last one there is nothing more for this job: fn is not called. */
+static void jr_nline_turn(wws_njob* nj, uint32_t ea, void (*fn)(uint8_t*, void*), void* arg)
+{
+    jr_nsvc* s = (jr_nsvc*)nj->svc;
+    const jr_file* f = s->f;
+    const uint32_t line = ea & ~127u;
+    uint32_t k = 0;
+    while (k < s->nln && s->ln[k].line != line) k++;
+    if (k == s->nln) {
+        if (k == sizeof s->ln / sizeof s->ln[0]) { jr_nfail(s, "native line updates on more than %u lines", k); return; }
+        s->ln[k].line = line; s->ln[k].at = 0; s->nln++;
+    }
+    const jr_ev* g = NULL;
+    for (uint32_t i = s->ln[k].at; i < f->ns[0]; i++) {
+        const jr_ev* e = &f->ev[f->sidx[0][i]];
+        if (e->type != EV_ATOM || e->b != line) continue;
+        if (e->ch == MFC_GETLLAR_CMD) { if (e->len >= 256) g = e; continue; }
+        if (!g || (e->ch == MFC_PUTLLC_CMD && e->c != 0)) continue;
+        uint8_t l[128];
+        memcpy(l, f->data + g->off + 128, 128);
+        fn(l, arg);
+        if (!s->timing && memcmp(l, f->data + e->off, 128)) {
+            uint32_t o = 0; while (l[o] == f->data[e->off + o]) o++;
+            jr_nfail(s, "native line update on 0x%08X: byte +0x%X is %02X, the recording stored %02X", line, o, l[o], f->data[e->off + o]);
+        }
+        s->ln[k].at = i + 1;
+        return;
+    }
+}
+/* did another SPU write the counter's line between this job's reads and stores? */
+static int jr_nothers(const jr_file* f)
+{
+    const uint8_t* cur = NULL; uint32_t line = 0;
+    for (uint32_t i = 0; i < f->ns[0]; i++) {
+        const jr_ev* e = &f->ev[f->sidx[0][i]];
+        if (e->type != EV_ATOM) continue;
+        if (e->ch == MFC_GETLLAR_CMD) {
+            if (cur && e->b == line && memcmp(cur, f->data + e->off + 128, 128)) return 1;
+            cur = f->data + e->off + 128; line = e->b;
+        } else if (e->c == 0) cur = f->data + e->off;
+        else return 1;
+    }
+    return 0;
+}
+/* the job did all of the shared work itself: the counter must end as the recording leaves it */
+static void jr_nshared_end(jr_nsvc* s)
+{
+    const jr_file* f = s->f;
+    if (!s->have_line || s->others) return;
+    for (uint32_t i = f->ns[0]; i-- > 0; ) {
+        const jr_ev* e = &f->ev[f->sidx[0][i]];
+        if (e->type != EV_ATOM || e->b != s->line_ea) continue;
+        if (memcmp(s->line, f->data + e->off + (e->ch == MFC_GETLLAR_CMD ? 128 : 0), 128))
+            jr_nfail(s, "the counter's line 0x%08X ends otherwise than in the recording", s->line_ea);
+        return;
+    }
+}
 static uint32_t jr_be32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+
+/* A set that is a list for some jobs and a plain load for others (the tables do not say): do these bytes at the end of its buffer
+ * make a DMA list? Every element a size of at most 16 KB and an address, all of them together no more than the buffer holds. */
+static int jr_is_list(const uint8_t* l, uint32_t bytes, uint32_t room)
+{
+    uint32_t all = 0;
+    if (bytes & 7u) return 0;
+    for (uint32_t o = 0; o < bytes; o += 8) {
+        const uint32_t a = jr_be32(l + o), n = a & 0x7FFFu, ea = jr_be32(l + o + 4);
+        if ((a & 0x7FFF8000u) || n > 0x4000u || (n && ea < 0x10000u)) return 0;
+        all += (n + 15u) & ~15u;
+    }
+    return all && all <= room;
+}
 
 /* the job's buffers from the job manager's tables in the start local store (wws_native.c's layout:
  * LS_SETS 0xDF0, LS_BUFS 0xEB0, LS_MAP 0x11B0, LS_RUNSLOT 0x12E0, LS_PARAMS 0x1350) */
@@ -1635,7 +1975,15 @@ static int jr_njob_build(const jr_file* f, const wws_nmod* m, wws_njob* nj, jr_n
         const uint32_t S = jr_be32(ls + 0xDF0 + L * 64 + set * 4);
         if (!S) continue;
         const uint32_t first = S >> 24, ppb = (S >> 16) & 0xFF, fbi = S & 0xFF;
-        const uint32_t p = ls[0x11B0 + fbi];
+        uint32_t p = ls[0x11B0 + fbi];
+        if (!PS3_TITLE_INF2)                                  /* the one of its buffers that something was loaded into, or else the first */
+            for (uint32_t lb = 0, n = (S >> 8) & 0x7F; lb < n && lb < 32; lb++) {
+                const uint32_t q = ls[0x11B0 + fbi + lb];
+                if (q == 0xFF) continue;
+                const uint8_t* const ent = ls + 0xEB0 + (fbi + q) * 8;
+                if (p == 0xFF) p = q;
+                if ((jr_be32(ent) & 0x08000000u) && ((jr_be32(ent) >> 8) & 0x3FFF) && (jr_be32(ent + 4) & ~15u)) { p = q; break; }
+            }
         if (p == 0xFF) continue;
         const uint32_t e0 = jr_be32(ls + 0xEB0 + (fbi + p) * 8), e1 = jr_be32(ls + 0xEB0 + (fbi + p) * 8 + 4);
         if (!(e0 & 0x08000000u)) continue;
@@ -1643,8 +1991,16 @@ static int jr_njob_build(const jr_file* f, const wws_nmod* m, wws_njob* nj, jr_n
         wws_nbuf* b = &nj->buf[set];
         b->used = 1; b->ea = e1 & ~15u; b->size = ((e0 >> 8) & 0x3FFF) << 4;
         b->load = b->ea && b->size; b->list = b->load && (m->list_sets >> set & 1); b->share = (e0 >> 30) & 1;
-        b->pages = (uint8_t)ppb; b->nbufs = (uint8_t)((S >> 8) & 0x7F);
-        if (!b->load || !set) continue;                       /* set 0: the job code */
+        b->pages = (uint8_t)ppb; b->nbufs = (uint8_t)((S >> 8) & 0x7F); b->ls = page << 10;
+        if (!b->load) continue;
+        if (!PS3_TITLE_INF2 && b->list && (((page + ppb) << 10) > SPU_LS_SIZE || b->size > ppb << 10 ||
+                                           !jr_is_list(ls + ((page + ppb) << 10) - b->size, b->size, ppb << 10))) b->list = 0;
+        if (PS3_TITLE_INF2 && !set) {                         /* set 0: the job code (a native may read its image) */
+            if ((page << 10) + b->size <= SPU_LS_SIZE && nst < WWS_NJOB_SETS) {
+                st[nst].dst = page << 10; st[nst].ea = b->ea; st[nst].size = b->size; st[nst].list = 0; st[nst].lls = 0; nst++;
+            }
+            continue;
+        }
         st[nst].dst = page << 10; st[nst].ea = b->ea; st[nst].size = b->size; st[nst].list = b->list;
         st[nst].lls = b->list ? ((page + ppb) << 10) - b->size : 0;   /* the list at the region's end (D & 7 = 0) */
         if (st[nst].dst + (b->list ? 0 : b->size) > SPU_LS_SIZE || st[nst].lls + b->size > SPU_LS_SIZE) {
@@ -1673,12 +2029,18 @@ static int jr_njob_build(const jr_file* f, const wws_nmod* m, wws_njob* nj, jr_n
             dest = (dest & ~15u) + ((sz + 15u) & ~15u);
         }
     }
+    if (m->shared) {                                          /* the counter's line as the job found it */
+        const uint32_t i = jr_nline_first(f);
+        if (i < f->ns[0]) jr_nprime(s, f->ev[f->sidx[0][i]].b, f->data + f->ev[f->sidx[0][i]].off + 128, 128);
+    }
     jr_nrange_merge(s);
     return 1;
 }
 
 static volatile long s_nat_n[JR_MAX_OVL], s_nat_ok[JR_MAX_OVL], s_nat_decl[JR_MAX_OVL], s_nat_fail[JR_MAX_OVL];
 static volatile uint64_t s_nat_ns[JR_MAX_OVL], s_nat_best_ns[JR_MAX_OVL];
+static volatile long s_nat_near[JR_MAX_OVL];                  /* of the right ones: floats off, within the limits; .. by how much at most */
+static double s_nat_rel[JR_MAX_OVL], s_nat_abs[JR_MAX_OVL];
 static volatile long s_nat_why[JR_MAX_OVL][32];
 
 /* after pass 1: 1 = pass (or no native for this module), 0 = the native is wrong (r->why) */
@@ -1700,8 +2062,18 @@ static int jr_native_pass(const jr_file* f, jr_result* r)
     t_primed_n = 0; t_chunks_n = 0;
     static SPU_THREAD_LOCAL wws_njob nj;
     memset(&nj, 0, sizeof nj);
-    nj.module = o; nj.read = jr_nread; nj.put = jr_nput; nj.atomic_add = jr_natomic; nj.svc = s;
+    nj.module = o; nj.read = jr_nread; nj.put = jr_nput; nj.atomic_add = jr_natomic; nj.line_update = jr_nline; nj.line = PS3_TITLE_INF2 ? jr_nline_rec : jr_nline; nj.svc = s;
+    s->shared = m->shared; s->others = m->shared && jr_nothers(f); s->have_line = 0; s->nln = 0;
+    nj.spu = !PS3_TITLE_INF2 || m->module == 223 ? jr_be32(f->ls0 + (f->gpr0[3]._u32[0] & SPU_LS_MASK & ~3u)) : ~0u;
+    s->turns = PS3_TITLE_INF2 ? nj.spu != ~0u : !m->shared;
+    s->m = m; memset(&s->off_by, 0, sizeof s->off_by);
+    if (m->flags & WWS_NMOD_ANY_SPLIT) jr_nmem_begin(s);
     s->f = f; s->put_i = s->atom_i = 0; s->nput = s->natom = 0; s->failed = 0; s->why[0] = 0; s->timing = 0;
+    s->any = (m->flags & WWS_NMOD_ANY_ORDER) != 0; s->fpcode = (m->flags & WWS_NMOD_FPCODE) != 0;
+    if (s->any) {
+        if (f->ns[0] > s->capdone) { s->capdone = f->ns[0] + 1024; s->done = (uint8_t*)realloc(s->done, s->capdone); }
+        memset(s->done, 0, f->ns[0]);
+    }
     char why[300] = "";
     const int ok = jr_njob_build(f, m, &nj, s, why, sizeof why);
     int ran = 0;
@@ -1710,31 +2082,39 @@ static int jr_native_pass(const jr_file* f, jr_result* r)
     if (ok) {
         const wws_njob nj0 = nj;
         const uint64_t q0 = jr_qpc();
-        ran = m->run(&nj);
+        ran = PS3_TITLE_INF2 ? m->run(&nj) : wws_njob_call(m, &nj);
         ns = jr_ns(jr_qpc() - q0); best = ns;
         fb = nj.fallback;
         if (ran == 1 && !s->failed) {
             uint32_t left = 0;                                 /* every recorded PUT matched */
-            for (uint32_t i = s->put_i; i < f->ns[0]; i++) {
+            if (m->flags & WWS_NMOD_ANY_SPLIT) jr_nmem_end(s);
+            else for (uint32_t i = s->any ? 0 : s->put_i; i < f->ns[0]; i++) {
                 const jr_ev* e = &f->ev[f->sidx[0][i]];
-                if (e->type == EV_DMA && mfc_is_put(e->ch)) left++;
+                if (e->type == EV_DMA && mfc_is_put(e->ch) && !(s->any && s->done[i])) left++;
             }
-            if (left) jr_nfail(s, "native made %u PUT(s), the recording has %u more", s->nput, left);
+            if (left && !s->others) jr_nfail(s, "native made %u PUT(s), the recording has %u more", s->nput, left);
+            jr_nshared_end(s);
         } else if (ran != 1 && !s->failed && (s->nput || s->natom)) {
             jr_nfail(s, "native declined (reasons 0x%X) after %u PUT(s) / %u atomic(s)", nj.fallback, s->nput, s->natom);
         }
         for (int k = 0; k < s_nat_repeat && ran == 1 && !s->failed; k++) {
             nj = nj0;
-            s->put_i = s->atom_i = 0; s->timing = 1;
+            s->put_i = s->atom_i = 0; s->timing = 1; s->have_line = 0; s->nln = 0;
             const uint64_t q1 = jr_qpc();
-            m->run(&nj);
+            if (PS3_TITLE_INF2) m->run(&nj); else wws_njob_call(m, &nj);
             const uint64_t d = jr_ns(jr_qpc() - q1);
             if (d < best) best = d;
             s->timing = 0; s->failed = 0;
         }
     }
-    for (uint32_t i = 0; i < s->nrg; i++) memset(vm_base + s->rg[i].lo, 0, s->rg[i].hi - s->rg[i].lo);
-    s->nrg = 0; t_primed_n = 0; t_chunks_n = 0;
+    /* As it was. The modules' own images are among it: the next recording's lifted code is found by comparing with them */
+    while (s->nwas) { const struct jr_nwas* const w = &s->was[--s->nwas]; memcpy(vm_base + w->ea, s->kept + w->at, w->size); }
+    s->nkept = 0; s->nrg = 0; t_primed_n = 0; t_chunks_n = 0;
+    if (ok && ran == 1 && !s->failed && s->off_by.words) {
+        s_nat_near[o]++;
+        if (s->off_by.rel > s_nat_rel[o]) s_nat_rel[o] = s->off_by.rel;
+        if (s->off_by.abs > s_nat_abs[o]) s_nat_abs[o] = s->off_by.abs;
+    }
     ReleaseSRWLockExclusive(&s_guest_lock);
     __atomic_add_fetch(&s_nat_n[o], 1, __ATOMIC_RELAXED);
     if (!ok || s->failed) {
@@ -1742,10 +2122,14 @@ static int jr_native_pass(const jr_file* f, jr_result* r)
         if (r->pass == 1) {
             r->pass = 0;
             snprintf(r->why, sizeof r->why, "native pass (%s): %s", m->name, ok ? s->why : why);
-        }
+        } else                              /* (the report has the lifted pass's reason) */
+            fprintf(stderr, "[jobreplay] native %d WRONG %s: %s\n", o, r->name, ok ? s->why : why);
         return 0;
     }
     if (ran != 1) {
+        static int s_dlog = -1;   /* PS3_JOBREPLAY_DECLINE_LOG=1: one line per declined job (file, reasons) */
+        if (s_dlog < 0) { const char* e = getenv("PS3_JOBREPLAY_DECLINE_LOG"); s_dlog = e && *e == '1'; }
+        if (s_dlog) fprintf(stderr, "[jobreplay] declined %s 0x%X\n", f->name, fb);
         __atomic_add_fetch(&s_nat_decl[o], 1, __ATOMIC_RELAXED);
         for (int b = 0; b < 32; b++) if (fb >> b & 1) __atomic_add_fetch(&s_nat_why[o][b], 1, __ATOMIC_RELAXED);
         return 1;
@@ -1765,23 +2149,6 @@ static int s_break_get = 0;   /* PS3_JOBREPLAY_BREAK=get: corrupt one served GET
  * transfers and channel waits. */
 typedef struct jr_slot { SRWLOCK lock; spu_context* ctx; uint64_t t0_ms; } jr_slot;
 
-/* PS3_JOBREPLAY_SPU_SHIFT=<n>: replay with another SPU number (kernel word LS 0x1C8, job context LS 0x1330): a job whose
- * output still matches everywhere else does not use the number. With PS3_JOBREPLAY_API=native only pass 2 is shifted (pass 1
- * runs the recorded policy module, whose own ticket lanes go by the number). */
-static void jr_spu_shift(uint8_t* ls)
-{
-    static int n = -1;
-    if (n < 0) { const char* e = getenv("PS3_JOBREPLAY_SPU_SHIFT"); n = e ? atoi(e) : 0; }
-    if (n <= 0) return;
-    static const uint32_t at[2] = { 0x1C8, 0x1330 };
-    for (int i = 0; i < 2; i++) if (!ls[at[i]] && !ls[at[i] + 1] && !ls[at[i] + 2] && ls[at[i] + 3] < 8)
-{
-        static volatile long said;
-        const uint8_t was = ls[at[i] + 3];
-        ls[at[i] + 3] = (uint8_t)((was + n) % 8);
-        if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 6) fprintf(stderr, "[jobreplay] SPU number at LS 0x%X: %u -> %u\n", at[i], was, ls[at[i] + 3]);
-    }
-}
 static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_slot* slot)
 {
     jr_tls* t = jr_tls_get();
@@ -1790,8 +2157,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     jr_restore(ctx, f->st0);
     memcpy(ctx->gpr, f->gpr0, sizeof ctx->gpr);
     memcpy(ctx->ls, f->ls0, SPU_LS_SIZE);
-    if (!s_api_native) jr_spu_shift(ctx->ls);
-    t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0;
+    t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0; t->detached = 0;
     t->f = f; t->cur[0] = t->cur[1] = 0; t->failed = 0; t->done = 0; t->why[0] = 0;
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = ctx; slot->t0_ms = jr_ms_now(); ReleaseSRWLockExclusive(&slot->lock);
     const uint64_t q0 = jr_qpc();
@@ -1805,7 +2171,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     r->rec_us = f->h->dur_ns / 1e3;
     if (t->failed) {
         r->pass = 0; snprintf(r->why, sizeof r->why, "%s", t->why);
-    } else if ((halted && t->done != 2) || !t->done) {
+    } else if (halted || !t->done) {
         r->pass = 0;
         snprintf(r->why, sizeof r->why, "the job did not return (halted=%d stop_request=%u status=0x%X pc=0x%05X)",
                  halted, ctx->stop_request, ctx->status, ctx->pc & SPU_LS_MASK);
@@ -1821,7 +2187,6 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
             uint32_t a; memcpy(&a, f->end_lines + 20 * i, 4);
             memcpy(rec_ls + (a & SPU_LS_MASK & ~15u), f->end_lines + 20 * i + 4, 16);
         }
-        if (!s_api_native) jr_spu_shift(rec_ls);
         r->pass = jr_compare_end(f, ctx, rec_ls, r->why, sizeof r->why);
     }
     if (s_api_native && r->pass == 1 && t_api_n > 0 && !t_api_over) {
@@ -1832,19 +2197,16 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
         jr_restore(ctx, f->st0);
         memcpy(ctx->gpr, f->gpr0, sizeof ctx->gpr);
         memcpy(ctx->ls, f->ls0, SPU_LS_SIZE);
-        jr_spu_shift(ctx->ls);
-        ctx->image_id = 199;                           /* WWS_NATIVE_IMAGE */
-        ctx->event_mask = 0;                           /* as the runner's contexts: no interrupts (no pipelined next-job load) */
-        /* the pipelined module's DMA list for the next job (parked at a stall-and-notify element when the job
-         * started): the runner never has one */
-        ctx->list_stall_mask = 0; ctx->list_stall_stat = 0; ctx->sn_defer = 0;
-        spu_ev_ack(ctx, 3u);
-        /* the policy module was resident as a code span (image 3 at LS 0xA00): the native API
+        t_api_pm.image = ctx->image_id; t_api_pm.policy = ctx->policy_mode;
+        memcpy(t_api_pm.code, ctx->resident_code, sizeof t_api_pm.code);
+        ctx->image_id = WWS_NATIVE_IMAGE;
+        /* the policy module was resident as a code span (its image at LS 0xA00): the native API
          * answers those addresses now, as in the runner's contexts */
         for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS; k++)
-            if (ctx->resident_code[k].image_id == wws_pm()->pm_image) memset(&ctx->resident_code[k], 0, sizeof ctx->resident_code[k]);
+            if (ctx->resident_code[k].image_id == g_wws_pm.image) memset(&ctx->resident_code[k], 0, sizeof ctx->resident_code[k]);
         ctx->ib_gen++;
-        t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0;
+        ctx->slot_gen++;   /* (jw3) */
+        t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0; t->detached = 0;
         t->f = f; t->cur[0] = t->cur[1] = 0; t->failed = 0; t->done = 0; t->why[0] = 0;
         g_spu_native_ran = 0; t_dead_n = 0; t_primed_n = 0; t->guest_locked = 0; t->native_ran = 0; t->prime_ticks = 0; t->nat_atom = 0;
         t_adead_n = 0;
@@ -1861,10 +2223,8 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
         t->active = 0; t->replaying = 0;
         if (t->failed) {
             r->pass = 0; snprintf(r->why, sizeof r->why, "%s", t->why);
-        } else if (halted2 || !(t->done || ((ctx->pc & SPU_LS_MASK) == f->h->ret_pc && (ctx->status & SPU_STATUS_RUNNING)))) {
-            /* (a job that resets its stack is re-entered from the driver: the wrapper's frame is gone, but a
-             *  return to the job manager is the job's end, as the runner's wws_native_run checks it) */
-            r->pass = 0; snprintf(r->why, sizeof r->why, "native API: the job did not return (pc=0x%05X halted=%d done=%d status=0x%X depth=%u stop=0x%X)", ctx->pc & SPU_LS_MASK, halted2, t->done, ctx->status, ctx->host_depth, ctx->stop_code);
+        } else if (halted2 || !t->done) {
+            r->pass = 0; snprintf(r->why, sizeof r->why, "native API: the job did not return (pc=0x%05X)", ctx->pc & SPU_LS_MASK);
         } else if (t_api_i != t_api_n) {
             r->pass = 0; snprintf(r->why, sizeof r->why, "native API: %d of the lifted API's %d calls made", t_api_i, t_api_n);
         } else if (t->cur[0] != f->ns[0]) {
@@ -1873,7 +2233,6 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
             snprintf(r->why, sizeof r->why, "native API: missing operations: replayed %u of %u; next recorded %s 0x%X a=0x%X b=0x%X",
                      t->cur[0], f->ns[0], s_ev_name[e->type < 8 ? e->type : 0], e->ch, e->a, e->b);
         } else {
-            jr_spu_shift(rec_ls);
             r->pass = jr_compare_end(f, ctx, rec_ls, r->why, sizeof r->why);
             if (!r->pass) {
                 char tmp[sizeof r->why]; snprintf(tmp, sizeof tmp, "native API: %s", r->why);
@@ -2116,6 +2475,9 @@ int spu_jobreplay_main(void)
                     o, nm ? nm->name : "?", s_nat_n[o], s_nat_ok[o], s_nat_decl[o], rl ? " (" : "", rl ? rs + 1 : "",
                     rl ? ")" : "", s_nat_fail[o], s_nat_ok[o] ? (double)s_nat_ns[o] / 1e3 / s_nat_ok[o] : 0.0,
                     s_nat_ok[o] ? (double)s_nat_best_ns[o] / 1e3 / s_nat_ok[o] : 0.0);
+            if (nm && s_nat_near[o])
+                fprintf(w, "[jobreplay]   of the exact ones %ld with floats that differ, by up to %.3g of their size and %.3g (its limits: %.3g, %.3g)\n",
+                        s_nat_near[o], s_nat_rel[o], s_nat_abs[o], (double)nm->rel, (double)nm->abs);
         }
         for (int o = 0; o < JR_MAX_OVL; o++) {
             if (mod[o].first_fail < 0) continue;

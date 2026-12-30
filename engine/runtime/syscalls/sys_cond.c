@@ -126,8 +126,14 @@ int64_t sys_cond_wait(ppu_context* ctx)
 {
     uint64_t timeout = LV2_ARG_U64(ctx, 1);
     /* Preserve upstream's opt-in wait diagnostics across the waiter rewrite. */
-    const char* peek = getenv("PS3_COND_PEEK");
-    if (peek) {
+    static const char* peek; static long probe_ms = -1;   /* read once: some threads wait thousands of times a second */
+    if (__builtin_expect(probe_ms < 0, 0)) {
+        const char* spurious = getenv("PS3_COND_SPURIOUS_MS");
+        const long ms = spurious ? atol(spurious) : 0;
+        peek = getenv("PS3_COND_PEEK");
+        probe_ms = ms > 0 ? ms : 0;
+    }
+    if (__builtin_expect(peek != NULL, 0)) {
         uint32_t ea = (uint32_t)strtoul(peek, NULL, 16);
         if (ea) {
             const uint8_t* p = vm_to_host(ea);
@@ -138,8 +144,6 @@ int64_t sys_cond_wait(ppu_context* ctx)
         }
     }
 #ifdef _WIN32
-    const char* spurious = getenv("PS3_COND_SPURIOUS_MS");
-    long probe_ms = spurious ? atol(spurious) : 0;
     if (probe_ms > 0 && !timeout) timeout = (uint64_t)probe_ms * 1000;
 #endif
     if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
@@ -218,8 +222,10 @@ static int64_t signal_cond(uint32_t id, int all)
     }
     /* Broadcast the host CV: only selected records return to the guest.
      * Waking an arbitrary host waiter could leave the selected one asleep. */
-    if (selected) cond_wake(c);
     cond_unlock(c);
+    /* After the lock: a sleeper woken before that starts, finds it taken and sleeps again. (The table is static and a host
+     * variable is never destroyed; a wake-up nobody is selected for ends in the loop above.) */
+    if (selected) cond_wake(c);
     return CELL_OK;
 }
 

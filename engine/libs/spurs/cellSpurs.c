@@ -1584,10 +1584,6 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
     s32 rc = spurs_check_wid_runnable(ea, 1, wid, value > 0xFF);
     if (rc) return rc;
     __atomic_store_n(vm_base + ea + SPURS_WKL_READY1 + wid, (u8)value, __ATOMIC_SEQ_CST);
-    {   /* PS3_SPURS_WIDTIME (spurs_kernel.c): the kick time per workload of the first instance kicked */
-        extern volatile uint32_t g_spurs_kick_inst; extern volatile int64_t g_spurs_kick_qpc[];
-        if (g_spurs_kick_inst == ea && wid < 16 && value) { LARGE_INTEGER c; QueryPerformanceCounter(&c); g_spurs_kick_qpc[wid] = c.QuadPart; }
-    }
     {   static int _n = 0;
         if (_n < 32)
             printf("[cellSpurs] ReadyCountStore(wid=%u, value=%u)\n", wid, value);

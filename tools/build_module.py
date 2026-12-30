@@ -1,6 +1,6 @@
 """Build the game module -- the lifted PPU/SPU code and the lifted firmware of a lift (PORT_DIR:
 recompiled/, spu/, lle/, lle_spu/), the native SPU rewrites, spu_dispatch_mt.c and the engine's
-runtime/game_module/*.c -- into Infamous2Game.dll (Windows) / libInfamous2Game.so (Linux), the
+runtime/game_module/*.c -- into InfamousGame.dll (Windows) / libInfamousGame.so (Linux), the
 file the prebuilt engine exe binds at start (engine/include/ps3emu/ps3_module.h).
 
     python -I tools/build_module.py [--port DIR] [--out DIR] [--jobs N] [--pgo gen|use:FILE]
@@ -11,9 +11,15 @@ no Windows SDK (the engine's runtime/game_module/shim headers stand in for the C
 the lifted code includes, and the C library itself is the engine's, handed over when it binds the
 module). --msvc-env compiles with Visual Studio's headers instead (the old build's, for A/B).
 
-Flags: those the single exe gave the same files (tools/rebuild_win.py step_compile + the port's
+Flags: those the single exe gave the same files (tools/rebuild.py step_compile + the port's
 CMakeLists), PORT_LIFT_OPT / PORT_SPU_ARCH the same switches. Incremental: an object is rebuilt
 when its command or any header it read changed (<obj>.dep). (slim split, 2026-11-14)
+
+What training runs counted (tools/counts.py), when no --pgo names counts of this PC's own:
+  PORT_COUNTS=0   leave out counts/library.txt: our own functions (natives/, engine/) without the counts that come with the port
+  PORT_HEAT=0|1|2 titles/<PORT_TITLE>.heat.txt, the addresses of the game's functions that run. 1 (default): those lie together in the
+                  library. 2: also the ones that never ran in the training are compiled for size, and calls to them count as
+                  unlikely. 0: not used
 """
 import argparse
 import concurrent.futures
@@ -24,14 +30,15 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WIN = os.name == "nt"
-MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so"}
+MODULE_FILE = {"windows": "InfamousGame.dll", "linux": "libInfamousGame.so"}
 # (cpu-compat, 2026-11-30) --isa v2: the module for processors without AVX2/FMA3 (x86-64-v2: SSE4.2, POPCNT),
 # a second file beside the default one; the engine picks by cpuid (engine/include/ps3emu/ps3_cpu.h).
-MODULE_FILE_V2 = {"windows": "Infamous2Game_v2.dll", "linux": "libInfamous2Game_v2.so"}
+MODULE_FILE_V2 = {"windows": "InfamousGame_v2.dll", "linux": "libInfamousGame_v2.so"}
 # Native SPU rewrites that cannot be built without AVX2/FMA3: left out of the v2 module, where their hooks run the
 # lifted job (same results, slower). (cpu-compat 2, 2026-12-02) none now: edge223_native, job216_lift_native,
 # job218_native and native_218 build for v2 through natives/spu/nat_v2.h (SIMDe's 256-bit forms, the exact RZ fma).
@@ -55,9 +62,7 @@ def find_llvm(host, llvm):
     try:
         sys.path.insert(0, os.path.join(ROOT, "tools"))
         import port_paths
-        p = port_paths.get("llvm", required=False)
-        if p:
-            cands.append(p)
+        cands += [p for p in (port_paths.ready_llvm(), port_paths.get("llvm", required=False)) if p]
     except Exception:
         pass
     exe = ".exe" if IS_WIN else ""
@@ -81,11 +86,11 @@ def find_llvm(host, llvm):
 
 
 # ---- the translation units ------------------------------------------------------------------
-def sources(port, tk, host, isa="v3"):
+def sources(port, tk, host, isa="v3", own=None):
     """[(group, path)]: ppu = lifted EBOOT + firmware PPU code (C++), spu = lifted SPU images,
-    firmware SPU code, the rewrites, the registrations, spu_dispatch_mt.c (C), mod = the module's
-    own side of the interface (C)."""
-    out = []
+    firmware SPU code, the rewrites, the registrations, spu_dispatch_mt.c (C), pc = the game's functions
+    written as PC code (C++), mod = the module's own side of the interface (C). own: the folder natives/ is in."""
+    out, own = [], own or ROOT
     for f in sorted(glob.glob(os.path.join(port, "recompiled", "*.cpp")) + glob.glob(os.path.join(port, "recompiled", "*.c"))):
         out.append(("ppu", f))
     for f in sorted(glob.glob(os.path.join(port, "lle", "*", "*.cpp"))):
@@ -104,17 +109,22 @@ def sources(port, tk, host, isa="v3"):
                     glob.glob(os.path.join(port, "lle_spu", "*_spu_register.c"))):
         out.append(("spu", f))
     out.append(("spu", os.path.join(tk, "runtime", "spu", "spu_dispatch_mt.c")))
+    # SPU functions written as PC code (natives/spu/native.h)
+    for f in sorted(glob.glob(os.path.join(own, "natives", "spu", "*.c"))):
+        out.append(("spu", f))
+    # the game's main-thread functions written as PC code (natives/main, 2026-12-16), for the hook slots [main1] of cheats/hooks.txt
+    for f in sorted(glob.glob(os.path.join(own, "natives", "main", "*.cpp"))):
+        out.append(("pc", f))
     gm = os.path.join(tk, "runtime", "game_module")
     out.append(("mod", os.path.join(gm, "ps3_module_data.c")))
     out.append(("mod", os.path.join(gm, "ps3_module_layout.c")))
-    # inFamous 1 port: g_spu_get_wide's module-side definition when no native SPU rewrite supplies it
-    if os.path.isfile(os.path.join(gm, "ps3_module_spu_vars.c")):
-        out.append(("mod", os.path.join(gm, "ps3_module_spu_vars.c")))
     if host == "windows":
         out.append(("mod", os.path.join(gm, "ps3_module_crt_win.c")))
         out.append(("mod", os.path.join(gm, "ps3_module_imports.c")))
+    elif os.path.isfile(os.path.join(gm, "ps3_module_slots_linux.c")):   # the import slots (ps3_module_direct.h)
+        out.append(("mod", os.path.join(gm, "ps3_module_slots_linux.c")))
     if not any(g == "ppu" and "recompiled" in p for g, p in out):
-        die("no lifted code in %s (recompiled/*.cpp): run the lift first (tools/rebuild_win.py)" % port)
+        die("no lifted code in %s (recompiled/*.cpp): run the lift first (tools/rebuild.py)" % port)
     return out
 
 
@@ -135,7 +145,7 @@ def kit_version(tk):
 
 # ---- flags -------------------------------------------------------------------------------------
 def win_flags(group, port, tk, a):
-    """clang-cl flags for a TU of the group: the single exe's (build.ninja of tools/rebuild_win.py's
+    """clang-cl flags for a TU of the group: the single exe's (build.ninja of tools/rebuild.py's
     build), with the shim in place of the MSVC/SDK headers."""
     eng = lambda *p: os.path.join(tk, *p)
     inc = [os.path.join(port, "recompiled"), eng("include"), eng("runtime", "ppu"), eng("runtime", "spu"),
@@ -149,19 +159,25 @@ def win_flags(group, port, tk, a):
         shim = eng("runtime", "game_module", "shim", "include")
         pre = ["/X", "-I" + shim, "/FI" + os.path.join(shim, "slim_prelude.h")]
     common = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-fno-strict-aliasing", "-fwrapv"]
-    defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1"]
-    if group == "ppu" and not a.no_direct:
+    defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1", "-DPS3_TITLE_INF2=0"]
+    if group in ("ppu", "pc") and not a.no_direct:
         pre = pre + ["/FI" + eng("runtime", "game_module", "ps3_module_direct.h")]
-    if group == "ppu":
+    if group == "spu":                     # not an optimisation: the engine compares the function's address
+        pre = pre + ["/FI" + eng("runtime", "game_module", "ps3_module_direct_spu.h")]
+    if group in ("ppu", "pc"):
         f = ["/DWIN32", "/D_WINDOWS", "/EHsc", "/O2", "/Ob2", "/DNDEBUG", "-std:c++20", "-MD"] + common
-        f += ["/w", "/bigobj", "/clang:-ffp-contract=off"] + [x for x in a.lift_opt.split(";") if x]
+        f += quiet(a, "/w") + ["/bigobj", "/clang:-ffp-contract=off"] + [x for x in a.lift_opt.split(";") if x]
+        if group == "pc":                  # no C++ library in the module: destructors need no unwind tables
+            f.append("/EHs-c-")
     else:
         f = ["/DWIN32", "/D_WINDOWS", "/O2", "/Ob2", "/DNDEBUG", "/std:c17", "-MD"] + common
-        f += ["-O2", "/clang:-ffp-contract=off"] + [x for x in a.spu_arch.split(";") if x] + ["/w"]
+        f += ["-O2", "/clang:-ffp-contract=off"] + [x for x in a.spu_arch.split(";") if x] + quiet(a, "/w")
         defs += ["-DSPU_USE_DISPATCH_MT"]
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
-    f += pgo_flags(a, "windows", group)
+    f += pgo_flags(a, "windows") if a.pgo else static_flags(a, group)
+    if group == "ppu" and getattr(a, "heat_header", ""):
+        pre = pre + ["/FI" + a.heat_header]
     if a.xdata:
         pre = pre + ["/FI" + a.xdata]
         defs += ["-DPS3_MODULE_DATA_IMPORT=1"]
@@ -169,7 +185,7 @@ def win_flags(group, port, tk, a):
 
 
 def linux_flags(group, port, tk, a, src=""):
-    """clang flags for the Linux module: the Linux single exe's (rebuild_win.py step_compile_linux +
+    """clang flags for the Linux module: the Linux single exe's (rebuild.py step_compile_linux +
     the port's CMakeLists GNU branch), position-independent, hidden by default. Thread-locals are
     initial-exec (the lifted code's g_trampoline_fn, read after every lifted call, stays one load);
     the module's TLS block (~155 KB with the natives' per-thread scratch) then has to fit glibc's
@@ -184,17 +200,23 @@ def linux_flags(group, port, tk, a, src=""):
     tls = ["-ftls-model=initial-exec"]
     common = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-fno-strict-aliasing", "-fwrapv",
               "-fPIC", "-fvisibility=hidden", "-fno-plt"] + tls
-    defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1"]
-    if group == "ppu":
-        f = ["-x", "c++", "-std=gnu++20", "-O2", "-DNDEBUG"] + common + ["-w", "-ffp-contract=off"]
-        f += [x for x in a.lift_opt.split(";") if x]
+    defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1", "-DPS3_TITLE_INF2=0"]
+    if group in ("ppu", "pc"):
+        f = ["-x", "c++", "-std=gnu++20", "-O2", "-DNDEBUG"] + common + quiet(a, "-w") + ["-ffp-contract=off"]
+        f += [x for x in a.lift_opt.split(";") if x] + (["-fno-exceptions"] if group == "pc" else [])
+        # the import slots, as on Windows (2026-12-07): the same IR, so the Windows-trained module profile matches
+        direct = eng("runtime", "game_module", "ps3_module_direct.h")
+        if not getattr(a, "no_direct", False) and os.path.isfile(os.path.join(eng("runtime", "game_module"), "ps3_module_slots_linux.c")):
+            f = ["-include", direct] + f
     else:
         f = ["-x", "c", "-std=gnu17", "-O2", "-DNDEBUG"] + common + ["-O2", "-ffp-contract=off"]
-        f += [x for x in a.spu_arch.split(";") if x] + ["-w"]
+        f += [x for x in a.spu_arch.split(";") if x] + quiet(a, "-w")
         defs += ["-DSPU_USE_DISPATCH_MT"]
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
-    f += pgo_flags(a, "linux")
+    f += pgo_flags(a, "linux") if a.pgo else static_flags(a, group)
+    if group == "ppu" and getattr(a, "heat_header", ""):       # (the linker can only order what has a section of its own)
+        f = ["-include", a.heat_header] + f + ["-ffunction-sections"]
     if getattr(a, "xdata", None):
         f = ["-include", a.xdata] + f
         defs += ["-DPS3_MODULE_DATA_IMPORT=1"]
@@ -233,20 +255,68 @@ def xdata_header(tk, out):
     return path
 
 
-def pgo_flags(a, host, group=None):
+def quiet(a, flag):
+    """The lifted code's "no warnings" flag. A build with a trained profile keeps one kind on (2026-12-07): IR PGO's
+    "hash mismatch" (-Wbackend-plugin), the function whose code changed since the training. With /w it was hidden and
+    rebuild.py's pgo_mismatch_summary said "every compiled function matched" even when one had not."""
+    return ["-Wno-everything", "-Wbackend-plugin"] if str(getattr(a, "pgo", "")).startswith("use:") else [flag]
+
+
+def static_flags(a, group):
+    """Static PGO (tools/static_pgo.py): the compile flags a lift with static guidance names in
+    recompiled/static_pgo.json (loop-hot call sites inlined with the -O3 budget), for the lifted code
+    (ppu, spu groups); none with a trained profile (--pgo) or for a lift without the file."""
+    return list(getattr(a, "static", None) or []) if group in ("ppu", "spu") else []
+
+
+def is_ours(src, port):
+    """Not translated: natives/ and the engine's own files. What the translators write lies in the port folder."""
+    return not os.path.normcase(os.path.abspath(src)).startswith(os.path.normcase(os.path.abspath(port)) + os.sep)
+
+
+def heat_files(a, out):
+    """(a header for the translated files, an order file for the linker) from the list of the game's functions that run
+    (titles/<id>.heat.txt, addresses only); two empty names without it. The marks move code, they do not change what it does."""
+    import counts
+    level = os.environ.get("PORT_HEAT") or "1"
+    src, decl = getattr(a, "heat", None) or counts.heat_file(os.environ.get("PORT_TITLE") or "BCUS98119"), os.path.join(a.port, "recompiled", "ppu_recomp.h")
+    if a.pgo or level not in ("1", "2") or not os.path.isfile(src) or not os.path.isfile(decl):
+        return "", ""
+    try:
+        heat = counts.read_heat(src)
+    except ValueError as e:
+        print(f"  {e}: the library is built without this list", flush=True)
+        return "", ""
+    import re
+    with open(decl, encoding="utf-8", errors="replace") as f:
+        there = re.findall(r"^void func_([0-9A-F]{8}\w*)\(ppu_context\* ctx\);", f.read(), re.M)
+    has, runs = set(there), set(heat["hot"]) | set(heat["ran"])
+    never = [n for n in there if n not in runs] if level == "2" else []
+    line = "__attribute__((%s)) void func_%s(struct ppu_context*);\n"
+    text = ("/* written by tools/build_module.py from titles/*.heat.txt */\n#pragma once\nstruct ppu_context;\n"
+            + "".join(line % ("hot", n) for n in heat["hot"] if n in has) + "".join(line % ("cold", n) for n in never))
+    name = "?func_%s@@YAXPEAUppu_context@@@Z\n" if a.host == "windows" else "_Z13func_%sP11ppu_context\n"      # as each compiler writes it
+    order = "".join(name % n for n in heat["hot"] + heat["ran"])
+    names = os.path.join(out, "heat.h"), os.path.join(out, "order.txt")
+    os.makedirs(out, exist_ok=True)
+    for path, t in zip(names, (text, order)):
+        if os.path.isfile(path):
+            with open(path, encoding="ascii") as f:
+                if f.read() == t:                       # nothing compiles again
+                    continue
+        with open(path, "w", encoding="ascii", newline="\n") as f:
+            f.write(t)
+    return names
+
+
+def pgo_flags(a, host):
     if not a.pgo:
         return []
     cl = (lambda x: "/clang:" + x) if host == "windows" else (lambda x: x)
-    names = ["-mllvm", "-static-func-full-module-prefix=false"]   # file-name scheme (rebuild_win.py PORT_PGO_NAMES=base)
+    names = ["-mllvm", "-static-func-full-module-prefix=false"]   # file-name scheme (rebuild.py PORT_PGO_NAMES=base)
     if a.pgo == "gen":
         return [cl("-fprofile-generate"), "-DPS3_MODULE_PGO_GEN=1"] + names
     if a.pgo.startswith("use:"):
-        # (inF1, 2026-12-27) PORT_PPU_PGO=<profdata>: the lifted PPU units read this one instead (the same training
-        # without the SPU code, whose loop counts make every PPU function look cold)
-        ppu = os.environ.get("PORT_PPU_PGO") if group == "ppu" else None
-        if ppu:
-            return [cl("-fprofile-use=" + ppu.replace("\\", "/")), cl("-Wno-profile-instr-unprofiled"),
-                    cl("-Wno-profile-instr-out-of-date"), "-DPS3_MODULE_PGO_USE=1"] + names
         return [cl("-fprofile-use=" + a.pgo[4:].replace("\\", "/")), cl("-Wno-profile-instr-unprofiled"),
                 cl("-Wno-profile-instr-out-of-date"), "-DPS3_MODULE_PGO_USE=1"] + names
     die("--pgo must be gen or use:<profdata>, not %r" % a.pgo)
@@ -352,7 +422,7 @@ def up_to_date(obj, key):
     return True
 
 
-def compile_one(cc, flags, src, obj, host, key, verbose):
+def compile_one(cc, flags, src, obj, host, key, verbose, cwd=None):
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     dep = obj + ".d"
     if host == "windows":
@@ -361,24 +431,97 @@ def compile_one(cc, flags, src, obj, host, key, verbose):
     else:
         cmd = [cc] + flags + ["-MD", "-MF", dep, "-c", "-o", obj, src]
     t0 = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=cwd)
     dt = time.time() - t0
     if p.returncode != 0:
         try:
             os.remove(obj)
         except OSError:
             pass
-        return src, dt, p.returncode, (p.stdout + p.stderr)[-6000:], cmd
-    deps = read_deps(dep) or [src]
+        said = p.stdout + p.stderr   # (a crash says why first, then a long list of addresses)
+        return src, dt, p.returncode, said if len(said) <= 6000 else said[:1000] + "\n ...\n" + said[-5000:], cmd
+    deps = [os.path.join(cwd or os.getcwd(), d) for d in read_deps(dep) or [src]]
     with open(obj + ".dep.json", "w", encoding="utf-8") as f:
         json.dump({"key": key, "deps": [[rel_root(d), stamp(d)] for d in deps if stamp(d)]}, f)
     return src, dt, 0, (p.stdout + p.stderr)[-200000:], cmd
+
+
+# What clang (or Windows about clang) says when there was no memory for it. A page file that is small or cannot grow
+# ends a compile long before the memory itself is used up: 0x5AF = Windows error 1455, 0xC0000017 / 0xC000012D the same
+# as an exit code; -9 / 137: ended by Linux for the memory it took.
+NO_MEMORY = ("out of memory", "paging file is too small", "(0x5af)", "bad_alloc", "bad allocation", "cannot allocate memory")
+NO_MEMORY_RC = (0xC0000017, 0xC000012D, -1073741801, -1073741523, -9, 137)
+
+
+def ran_out(rc, msg):
+    return rc != 0 and (rc in NO_MEMORY_RC or any(s in msg.lower() for s in NO_MEMORY))
+
+
+def crashed(rc, msg):
+    """the compiler itself fell over: mostly for memory too, though it does not always get to say so"""
+    return rc != 0 and "frontend command failed due to signal" in msg
+
+
+def memory_to_promise():
+    """Windows: the bytes that can still be allocated (memory + page file, less what every program has reserved); it is
+    this that runs out, not the free memory. Elsewhere None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [(n, ctypes.c_uint64) for n in
+                    ("total_phys", "avail_phys", "total_commit", "avail_commit", "total_virt", "avail_virt", "avail_ext")]
+    st = Status(length=ctypes.sizeof(Status))
+    return st.avail_commit if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else None
+
+
+class Slots:
+    """How many compiles run at once. One that found no memory gives its slot back and starts again when another has
+    ended, so the build gets slower instead of stopping; the last try of a file runs alone. A crash of the compiler gets
+    two more tries. A slot comes back when a file has compiled and there is room for one more (ROOM)."""
+    TRIES = 6
+    ROOM = 3 << 30   # a large file takes about 1 GB; the others that run may still be growing
+
+    def __init__(self, n):
+        self.cv, self.allowed, self.running, self.stop = threading.Condition(), max(1, n), 0, False
+        self.most = self.allowed
+
+    def run(self, fn, name):
+        for left in range(self.TRIES - 1, -1, -1):
+            with self.cv:
+                self.cv.wait_for(lambda: self.stop or self.running < (self.allowed if left else 1))
+                if self.stop:
+                    return None
+                self.running += 1
+            r = None
+            try:
+                r = fn()
+            finally:
+                with self.cv:
+                    self.running -= 1
+                    again = r is not None and left > 0 and (ran_out(r[2], r[3]) or (left > self.TRIES - 3 and crashed(r[2], r[3])))
+                    if again:
+                        self.allowed = max(1, min(self.allowed, self.running + 1) - 1) if self.running else 1
+                        print(f"  not enough free memory (or a crash) at {name}: it is compiled again, {self.allowed} at once for now", flush=True)
+                    elif self.allowed < self.most and (memory_to_promise() or 0) > self.ROOM:
+                        self.allowed += 1
+                    self.cv.notify_all()
+            if not again:
+                return r
+            time.sleep(1)
+
+    def end(self):
+        with self.cv:
+            self.stop = True
+            self.cv.notify_all()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--port", default=os.environ.get("PORT_DIR") or os.path.join(ROOT, "work", "port"))
     ap.add_argument("--engine", default=os.environ.get("PORT_TK") or os.path.join(ROOT, "engine"))
+    ap.add_argument("--sources", default=ROOT, help="the folder natives/ is in (another edition of the game: work/edition/src)")
+    ap.add_argument("--heat", help="the list of the functions that run (default: titles/<id>.heat.txt)")
     ap.add_argument("--out", help="objects and logs (default: <port>/module)")
     ap.add_argument("--dll-dir", help="where the module file goes (default: --out), next to the engine exe")
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("PORT_JOBS") or 0) or (os.cpu_count() or 4))
@@ -398,7 +541,7 @@ def main():
                          % (MODULE_FILE["windows"], MODULE_FILE_V2["windows"]))
     ap.add_argument("--only", help="compile only the units whose path holds one of these (comma list); implies --compile-only")
     a = ap.parse_args()
-    a.port, a.engine = os.path.abspath(a.port), os.path.abspath(a.engine)
+    a.port, a.engine, a.sources = os.path.abspath(a.port), os.path.abspath(a.engine), os.path.abspath(a.sources)
     out = os.path.abspath(a.out or os.path.join(a.port, "module"))
     if a.host == "windows":
         a.lift_opt = os.environ.get("PORT_LIFT_OPT", "/clang:-O2;/arch:AVX2;/GS-")
@@ -416,6 +559,8 @@ def main():
             die("--isa v2: PORT_LIFT_OPT / PORT_SPU_ARCH name no ISA to swap (%s | %s)" % (a.lift_opt, a.spu_arch))
         out = out + "-v2"   # its own objects: a v3 and a v2 build never rebuild each other
     a.kit = kit_version(a.engine)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    a.static = []   # no branch-hint profile: measured equal to none on inFAMOUS 2
     a.xdata = xdata_header(a.engine, out) if a.data_import else None
     cc, ld, bindir = find_llvm(a.host, a.llvm)
     env_msvc = None
@@ -430,48 +575,71 @@ def main():
             os.environ.pop(k, None)
     if env_msvc:
         os.environ.clear(); os.environ.update(env_msvc)
-    tus = sources(a.port, a.engine, a.host, a.isa)
+    tus = sources(a.port, a.engine, a.host, a.isa, a.sources)
     if a.only:
         keys = [k for k in a.only.split(",") if k]
         tus = [t for t in tus if any(k in t[1].replace("\\", "/") for k in keys)]
         a.compile_only = True
     ccstamp = stamp(cc)
+    a.heat_header, order = heat_files(a, out)
+    ours = ""                    # the counts of our own functions that come with the port
+    if not a.pgo and os.environ.get("PORT_COUNTS") != "0":
+        import counts
+        ours = counts.ready(counts.LIBRARY, out, counts.profdata_tool(os.path.dirname(bindir)))
+    a.kit += (" +counts" if ours else "") + (" +heat" + (os.environ.get("PORT_HEAT") or "1") if order else "")   # (the game's log says it)
+    b = argparse.Namespace(**dict(vars(a), pgo="use:" + ours)) if ours else a
     work = []
     for group, src in tus:
-        flags = win_flags(group, a.port, a.engine, a) if a.host == "windows" else \
-            linux_flags(group, a.port, a.engine, a, src)
+        c = b if ours and is_ours(src, a.port) else a
+        flags = win_flags(group, a.port, a.engine, c) if a.host == "windows" else \
+            linux_flags(group, a.port, a.engine, c, src)
+        if c is not a:               # (this define is for a library whose every part has counts: the log says so)
+            flags = [f for f in flags if f != "-DPS3_MODULE_PGO_USE=1"]
         obj = obj_path(out, a.port, a.engine, group, src)
-        key = hashlib.sha1(json.dumps([key_text(cc), ccstamp, [key_text(f) for f in flags]]).encode()).hexdigest()
-        work.append((group, src, obj, flags, key))
+        # clang names what is in an unnamed namespace by the file's name as it was given: from ROOT on, or the counts of a training
+        # would fit only in the folder they were made in
+        given = "natives/main/" + os.path.basename(src) if group == "pc" else src
+        key = hashlib.sha1(json.dumps([key_text(cc), ccstamp, [key_text(f) for f in flags]] + [given] * (given != src)).encode()).hexdigest()
+        work.append((group, src, obj, flags, key, given))
     todo = [w for w in work if not up_to_date(w[2], w[4])]
     todo.sort(key=lambda w: -os.path.getsize(w[1]))     # the big lifted chunks first
     print(f"[module] {len(work)} translation units, {len(todo)} to compile, {a.jobs} at once "
           f"({os.path.basename(cc)}, {a.host}{', MSVC headers' if a.msvc_env else (', shim headers' if a.host == 'windows' else '')}"
-          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else ''}; kit {a.kit}; x86-64-{a.isa})", flush=True)
+          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else (', counts of our own functions' if ours else '') + (', order of what runs' if order else '')}; kit {a.kit}; x86-64-{a.isa})", flush=True)
     t0 = time.time()
     failed = []
     os.makedirs(out, exist_ok=True)
     clog = open(os.path.join(out, "compile.log"), "w", encoding="utf-8", errors="replace")   # every unit's output (PGO notes)
+    slots = Slots(a.jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
-        futs = [ex.submit(compile_one, cc, w[3], w[1], w[2], a.host, w[4], a.verbose) for w in todo]
-        done = 0
+        futs = [ex.submit(slots.run, lambda w=w: compile_one(cc, w[3], w[5], w[2], a.host, w[4], a.verbose, a.sources if w[5] != w[1] else None),
+                          os.path.basename(w[1])) for w in todo]
+        done, said, notes = 0, 0.0, []
         for fu in concurrent.futures.as_completed(futs):
+            if fu.cancelled() or fu.result() is None:   # (not started any more: another file failed)
+                continue
             src, dt, rc, msg, cmd = fu.result()
             done += 1
             clog.write(f"$ {src} ({dt:.1f}s, exit {rc})\n{msg}\n")
+            notes.append(msg)
             name = os.path.relpath(src, a.port) if src.startswith(a.port) else os.path.basename(src)
             if rc:
                 failed.append(src)
                 print(f"  FAILED {name} (exit {rc}):\n{msg}\n  command: {' '.join(cmd)}", flush=True)
                 if not a.keep_going:
+                    slots.end()
                     for f in futs:
                         f.cancel()
-            elif dt > 20 or a.verbose:
+            elif dt > 20 or a.verbose or time.time() - said >= 1.0:   # (the count that Setup shows: rebuild.py heartbeat)
+                said = time.time()
                 print(f"  [{done}/{len(todo)}] {name} {dt:.0f}s" + (("\n" + msg[-2000:]) if a.verbose and msg else ""), flush=True)
     tc = time.time() - t0
     clog.close()
     if failed:
         die(f"{len(failed)} translation unit(s) failed")
+    if ours or a.pgo.startswith("use:"):
+        import counts
+        counts.say_lost("\n".join(notes), "module")
     print(f"[module] compiled in {tc:.1f}s", flush=True)
     if a.compile_only:
         return
@@ -483,12 +651,12 @@ def main():
     t1 = time.time()
     if a.host == "windows":
         args = ["/DLL", "/NODEFAULTLIB", "/ENTRY:ps3_module_dll_entry", "/MACHINE:X64", "/INCREMENTAL:NO",
-                *(["/MAP:" + dst + ".map"] if os.environ.get("PORT_MAP") else []),   # PORT_MAP=1: names of static functions (host_sample.py)
-                "/OPT:REF", "/OPT:NOICF" if os.environ.get("PORT_NOICF") else "/OPT:ICF", "/NOIMPLIB", "/OUT:" + dst]
-        args += ["/NOPDB" if a.no_pdb else "/DEBUG:FULL", ] + ([] if a.no_pdb else ["/PDB:" + os.path.splitext(dst)[0] + ".pdb"])
-        args += [x for x in os.environ.get("PORT_MODULE_LINK", "").split(";") if x]   # (inF1) extra lld-link options
+                "/OPT:REF", "/OPT:ICF", "/NOIMPLIB", "/OUT:" + dst]
+        args += ["/NOPDB" if a.no_pdb else "/DEBUG:FULL", ] + ([] if a.no_pdb else ["/PDB:" + os.path.splitext(dst)[0] + ".pdb", "/MAP:" + os.path.splitext(dst)[0] + ".map"])
         if a.pgo == "gen":
             args += pgo_runtime_win(bindir, out)
+        if order:                          # (4037: an address of the list that this translation has no function for)
+            args += ["/order:@" + order, "/ignore:4037"]
         flavor = ["-flavor", "link"] if os.path.basename(ld).lower().startswith("lld.") else []
         args.append(kernel32_implib(ld, flavor, out))
         with open(rsp, "w", encoding="utf-8") as f:
@@ -499,6 +667,8 @@ def main():
                 "--icf=all", "-soname", MODULE_FILE["linux"]]
         if a.pgo == "gen":
             args += pgo_runtime_linux(bindir)
+        if order:
+            args += ["--symbol-ordering-file=" + order, "--no-warn-symbol-ordering"]
         # GNU response-file quoting (GitHub #92): a path with a space (a port folder named "inFAMOUS 2 port") split
         # into two arguments unquoted; inside double quotes only \ and " need escaping
         with open(rsp, "w", encoding="utf-8") as f:
@@ -514,7 +684,8 @@ def main():
     mb = os.path.getsize(dst) / 1048576
     print(f"[module] linked {dst} ({mb:.1f} MB) in {tl:.1f}s; total {time.time() - t0:.1f}s", flush=True)
     with open(os.path.join(out, "module.json"), "w", encoding="utf-8") as f:
-        json.dump({"file": dst, "kit": a.kit, "host": a.host, "isa": a.isa, "pgo": a.pgo, "msvc_env": a.msvc_env,
+        json.dump({"file": dst, "kit": a.kit, "host": a.host, "isa": a.isa, "pgo": a.pgo, "counts": os.path.basename(ours),
+                   "heat": (os.environ.get("PORT_HEAT") or "1") if order else "0", "static_pgo": bool(a.static), "msvc_env": a.msvc_env,
                    "compiler": cc, "units": len(work), "compiled": len(todo), "compile_s": round(tc, 1),
                    "link_s": round(tl, 1), "MB": round(mb, 2), "built": time.strftime("%Y-%m-%d %H:%M:%S")},
                   f, indent=1)
@@ -524,7 +695,7 @@ def host_isa(host, engine_dir):
     """--isa auto: v2 when this PC's processor has no AVX2/FMA3, else v3. The engine exe beside the module
     answers (PS3_CPU_QUERY=1: the same cpuid check it starts with, engine/runtime/module/ps3_cpu_check.c);
     without one that answers (an engine from before the check, none built yet), v3, as before."""
-    exe = os.path.join(engine_dir, "Infamous2Recomp.exe" if host == "windows" else "Infamous2Recomp")
+    exe = os.path.join(engine_dir, "InfamousRecomp.exe" if host == "windows" else "InfamousRecomp")
     if (host == "windows") != IS_WIN or not os.path.isfile(exe):
         return "v3"
     try:

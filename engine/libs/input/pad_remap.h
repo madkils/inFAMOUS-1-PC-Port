@@ -9,7 +9,7 @@
  *     g_pad_overlay_raw), PadInputMap's codes out (macOS key codes by US
  *     position, the mouse bits, the controller bit numbers of pad_input_map.h).
  *     Only keys cellPad's Windows reader (pad_win_keys) can see map to a code.
- *   - The keys the window and the menu keep: F1 (HUD), F2 (menu), F3 (lighting
+ *   - The keys the window and the menu keep: F1 (HUD), F2 (menu), F4 (debug tool), F3 (lighting
  *     A/B), F7 (the Cheats page's quick key: go to the saved spot), F9 (play-log
  *     mark), F11 and Alt+Enter (fullscreen), Alt (Alt+Tab, Alt+F4), the
  *     Windows keys and Print Screen. Esc cancels here, so a press cannot bind
@@ -24,7 +24,7 @@
  *   - Return and keypad Enter are ONE key on Windows (cellPad reads both from
  *     VK_RETURN), so they bind, unbind and conflict together.
  *   - Names for the menu: Windows key names, PlayStation button names, what each
- *     control does in inFAMOUS 2.
+ *     control does in the game (inFAMOUS 2 here, the first one in inf1_controls.h).
  *
  * The map itself (bindings, file format, writer) is pad_input_map.h; this
  * header only edits a PadInputMap. No SDL, no Windows headers.
@@ -48,6 +48,9 @@ typedef struct { int kind; uint32_t code; } PrmInput;
 /* ---- the PS3 controls, in the menu's order, with what they do -------------- */
 typedef struct { int ctl; const char* name; const char* does; } PrmRow;
 static const PrmRow prm_rows[PIM_N_CONTROLS] = {
+#if !PS3_TITLE_INF2
+    INF1_ROWS
+#else
     { PIM_CROSS, "Cross", "Jump" },               { PIM_CIRCLE, "Circle", "Dive roll, drop" },
     { PIM_SQUARE, "Square", "Melee" },            { PIM_TRIANGLE, "Triangle", "Finisher" },
     { PIM_L1, "L1", "Aim" },                      { PIM_R1, "R1", "Bolt, use" },
@@ -60,7 +63,11 @@ static const PrmRow prm_rows[PIM_N_CONTROLS] = {
     { PIM_LS_LEFT, "Left stick left", "Move left" },    { PIM_LS_RIGHT, "Left stick right", "Move right" },
     { PIM_RS_UP, "Right stick up", "Look up" },         { PIM_RS_DOWN, "Right stick down", "Look down" },
     { PIM_RS_LEFT, "Right stick left", "Look left" },   { PIM_RS_RIGHT, "Right stick right", "Look right" },
+    { PIM_VIEW, "First person", "On and off. Controller: tap R3, or set a button" },
+#endif
 };
+/* How many of them a list shows: "first person", the last, is the second game's alone. */
+#define PRM_N_ROWS (PS3_TITLE_INF2 ? PIM_N_CONTROLS : PIM_N_CONTROLS - 1)
 static inline const PrmRow* prm_row_of(int ctl)
 {
     for (int i = 0; i < PIM_N_CONTROLS; i++) if (prm_rows[i].ctl == ctl) return &prm_rows[i];
@@ -179,6 +186,7 @@ static inline int prm_capture_key(int scancode, int alt_held, PrmInput* out, con
     case 58:  *why = "F1 shows and hides the performance HUD."; return PRM_CAP_RESERVED;
     case 59:  *why = "F2 opens and closes this menu."; return PRM_CAP_RESERVED;
     case 60:  *why = "F3 is the lighting comparison switch."; return PRM_CAP_RESERVED;
+    case 61:  *why = "F4 opens the debug tool."; return PRM_CAP_RESERVED;
     case 64:  *why = "F7 is the Cheats page's quick key (go to the saved spot)."; return PRM_CAP_RESERVED;
     case 66:  *why = "F9 marks a moment in the play log."; return PRM_CAP_RESERVED;
     case 68:  *why = "F11 switches fullscreen."; return PRM_CAP_RESERVED;

@@ -120,7 +120,7 @@ static void fd_init(void)
 static inline int fd_takes(u32 n_draw)
 {
     return s_ic_hit && dc.vbuf && s_ic_cur && s_ic_cur->ibuf && s_ic_cur->n_draw == n_draw &&
-           g.be->bind_vs_constants_range && !g.vpc_full && (!g.be->set_hud || s_fd_hud_block == 0) &&
+           g.be->bind_vs_constants_range && !g.vpc_full && s_fd_hud_block == 0 &&
            __atomic_load_n(&s_fd_skipfp, __ATOMIC_RELAXED) <= 1;
 }
 
@@ -246,6 +246,7 @@ static void fd_draw_ex(u32 prim, rsx_topology topology, const rsx_vertex_layout_
     }
     fd_plan p;
     fd_compute(&p, topology, layout, n_draw, g.fp_cb);
+    if (__builtin_expect(s_pm.check, 0) && !s_dl.pipe_fixed) eng_pm_check_draw(s_dl.fp, g.fp_cb);
     DL_MARK(7);
     /* the depth attachment's first clear, as the tail */
     const u32 zslot = s_dl.zslot;
@@ -255,6 +256,8 @@ static void fd_draw_ex(u32 prim, rsx_topology topology, const rsx_vertex_layout_
         g.zdepths[zslot].cleared = 1;
         g.zdepths[zslot].had_write = 0;
     }
+    if (__builtin_expect(s_shc.ovr >= 0, 0) && zslot != ENG_INVALID && s_dl.rs.depth_test && s_dl.rs.depth_write)
+        eng_shc_slot_written(zslot, 1);   /* [shcache] before the draw */
     if (tex) {   /* (S1) as the tail sends them (before the constants: the backend only keeps them) */
         if (s_fdx.pipe_send) g.be->bind_pipeline(g.be->user, s_fdx.pipeline);
         g.be->bind_textures(g.be->user, s_fdx.tex, s_fdx.samp, s_fdx.mask);
@@ -274,11 +277,13 @@ static void fd_draw_ex(u32 prim, rsx_topology topology, const rsx_vertex_layout_
     else
         g.be->draw_vbuf_ib(g.be->user, p.topology, p.vbuf, p.vcount, p.stride, p.ibuf, p.icount);
     DL_MARK_DRAW1();
+    ENG_CITY_DREW();
     if (!s_dl.pipe_fixed) g.guest_draws++;
     if (zslot != ENG_INVALID && s_dl.rs.depth_test && s_dl.rs.depth_write) {   /* as the tail */
         g.zdepths[zslot].had_write = 1;
         g.zdepths[zslot].stamp = ++s_surf_clock;
         g.zdepths[zslot].kq = (u8)s_dl.tkq;
+        g.zdepths[zslot].ndraw++;
         eng_shres_note_draw(s_dl.tkq, s_dl.targets[0]);   /* [shadow] the caster count of the scaled maps */
         g.zdepths[zslot].snapshot_valid = 0; g.zdepths[zslot].crop_z_valid = 0;
         g.zdepths[zslot].snapshot_rgba_valid = 0; g.zdepths[zslot].crop_valid = 0;
@@ -651,6 +656,9 @@ static void fd_report(void)
                       (double)g_eng_fd_tex[0] * d, (double)g_eng_fd_tex[1] * d, (double)g_eng_fd_tex[2] * d,
                       (unsigned long long)g_eng_fd_tex[7]);
     for (u32 i = 0; i < 7u; i++) g_eng_fd_tex[i] = 0;
+    if (k > 0 && k < (int)sizeof line - 100)   /* PS3RECOMP_VK_FAST_SREF */
+        k += snprintf(line + k, sizeof line - (size_t)k, "; stencil reference set by the record: %.1f%%", (double)g_eng_fd_be[9] * bd);
+    g_eng_fd_be[9] = 0;
     if (s_fd_verify && k > 0 && k < (int)sizeof line - 400)
         k += snprintf(line + k, sizeof line - (size_t)k, "; VERIFY: %llu draws checked, %llu differences;"
                       " backend %llu checked, %llu differences; pair ways %llu checked, %llu differences;"

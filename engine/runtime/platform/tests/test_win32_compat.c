@@ -122,6 +122,27 @@ static DWORD WINAPI flag_worker(LPVOID arg) { InterlockedExchange((volatile LONG
 static DWORD WINAPI exit_worker(LPVOID arg) { (void)arg; ExitThread(7); return 0; }
 static unsigned crt_worker(void* arg)       { (void)arg; return 11; }
 
+/* A thread has the stack it asked for, whatever the C library takes out of it: nearly all of it is used here */
+static DWORD WINAPI deep_worker(LPVOID size)
+{
+    const size_t n = (size_t)(uintptr_t)size - 16 * 1024;
+    volatile char* const p = (volatile char*)__builtin_alloca(n);
+    for (size_t i = n; i > 0; i -= i < 1024 ? i : 1024) p[i - 1] = (char)i;      /* from the top down, as calls do */
+    return 5;
+}
+static void test_thread_stack(void)
+{
+    static const size_t sizes[] = { 64 * 1024, 256 * 1024, 1024 * 1024 };
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        DWORD code = 0;
+        HANDLE h = CreateThread(NULL, sizes[i], deep_worker, (LPVOID)(uintptr_t)sizes[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(h != NULL);
+        CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(h, &code) && code == 5);
+        CHECK(CloseHandle(h));
+    }
+}
+
 static void test_thread_lifecycle(void)
 {
     volatile LONG started = 0;
@@ -273,8 +294,28 @@ static DWORD WINAPI addr_waiter(LPVOID a)
     return 0;
 }
 
+/* two threads take turns, each asleep until the other rings: a lost wake shows as a wait that ran out */
+static volatile LONG g_turn, g_late;
+static DWORD WINAPI turn_taker(LPVOID a)
+{
+    const LONG me = (LONG)(size_t)a;
+    for (LONG i = me; i < 40000; i += 2) {
+        for (LONG t; (t = g_turn) != i; )
+            if (!WaitOnAddress(&g_turn, &t, sizeof t, 2000)) InterlockedIncrement(&g_late);
+        InterlockedExchange(&g_turn, i + 1);
+        WakeByAddressSingle((PVOID)&g_turn);
+    }
+    return 0;
+}
+
 static void test_wait_on_address(void)
 {
+    HANDLE two[2];
+    for (size_t i = 0; i < 2; i++) two[i] = CreateThread(NULL, 0, turn_taker, (LPVOID)i, 0, NULL);
+    CHECK(WaitForMultipleObjects(2, two, TRUE, 30000) == WAIT_OBJECT_0);
+    CHECK(g_turn == 40000 && g_late == 0);
+    CloseHandle(two[0]); CloseHandle(two[1]);
+
     ULONGLONG waited = 0;
     HANDLE th = CreateThread(NULL, 0, addr_waiter, &waited, 0, NULL);
     Sleep(60);
@@ -953,6 +994,7 @@ int main(void)
     test_interlocked();
     test_file_attributes();
     test_threads_and_cs();
+    test_thread_stack();
     test_thread_lifecycle();
     test_events();
     test_semaphores();

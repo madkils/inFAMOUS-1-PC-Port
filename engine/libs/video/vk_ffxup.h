@@ -17,6 +17,12 @@ int  vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color, const vk
                        const vk_dlss_image* mv, const vk_dlss_image* react, const vk_dlss_image* out,
                        float jx, float jy, int reset, float frame_ms, float cam_near, float cam_far, float fov_y);
 void vk_ffxup_shutdown(void);
+/* [drs] the largest render size of the session: the context is made for it, smaller inputs cost nothing */
+void vk_ffxup_set_max(uint32_t w, uint32_t h);
+
+/* AMD's own dials, for all the frames from now on; a name that is not one of kDial (vk_ffxup.cpp) gives 0. v < -9: AMD's value again.
+ * In the game: PS3RECOMP_FFX_TUNE=<name>=<value>[,...] */
+int vk_ffxup_tune(const char* name, float v);
 
 /* [fg] AMD FSR 3 frame generation (PS3RECOMP_FRAMEGEN=1; amd_fidelityfx_framegeneration_vk.dll beside the exe):
  * AMD's own swapchain in place of ours shows a made frame between two of the game's and paces the two. */

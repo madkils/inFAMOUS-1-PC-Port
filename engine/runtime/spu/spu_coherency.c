@@ -13,8 +13,10 @@
 #include <stdlib.h>
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "spu_coherency.h"
+#include "spu_dm1_diag.h"   /* (dm1) -DDM1_DIAG only */
 #include "spu_jobrec.h"     /* g_spu_jobrec_mode (PS3_COH_WALK_LEAN) */
 #include "../../include/ps3emu/ps3_limits.h"   /* PS3RECOMP_LIMITS: runtime gauges */
+#include "../../include/ps3emu/ps3_cohlines.h" /* PS3_COH_LINES: who stores into reserved lines */
 #ifndef _WIN32
 #include <execinfo.h>
 #include <dlfcn.h>
@@ -26,6 +28,29 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#ifndef COH_HERE
+#define COH_HERE() ((void)0)       /* where the order of two steps counts: tests/test_coh_quick.c waits here at random */
+#endif
+/* PS3_COH_QUICK (default 1): a store into a line that was reserved once costs one swap (the line's lock) and one fence; it looks for
+ * holders only when somebody has reserved in this part of the memory since the last look (s_want, below). 0 = as before: five locked
+ * steps, and a walk over every thread's and every SPU's reservation at each store. */
+static int s_coh_quick = -1;
+static __attribute__((noinline, cold)) int coh_quick_init(void);
+static inline int coh_quick(void)
+{
+    const int v = __atomic_load_n(&s_coh_quick, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : coh_quick_init();
+}
+/* a full barrier; a locked step on the own stack does the same as mfence for ordinary memory, in half the time */
+static inline void coh_fence(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    __asm__ __volatile__("lock; orl $0, (%%rsp)" ::: "memory", "cc");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 /* ===========================================================================
  * The lock-line lock
@@ -141,9 +166,24 @@ static void ll_take(ll_stripe* s)
         } while (_InterlockedExchange(&s->v, 1));
     }
 got:
-    _InterlockedIncrement(&s->seq);                  /* odd: a writer is in */
+    /* odd: a writer is in. Only the holder writes seq, and this processor shows a thread's stores to the others in their order: seq odd, the
+     * holder's stores, seq even, the lock free. So plain stores do (the other systems' version below has always been like that). */
+    if (coh_quick()) {
+        __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    } else _InterlockedIncrement(&s->seq);
+    COH_HERE();
 }
-static void ll_drop(ll_stripe* s) { _InterlockedIncrement(&s->seq); _InterlockedExchange(&s->v, 0); }
+static void ll_drop(ll_stripe* s)
+{
+    COH_HERE();
+    if (coh_quick()) {
+        __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->v, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    _InterlockedIncrement(&s->seq); _InterlockedExchange(&s->v, 0);
+}
 static __attribute__((noinline)) long ll_seq_wait(ll_stripe* s)
 {
     long q;
@@ -282,7 +322,7 @@ static int ll_global(void);
  * today) wakes at once, as before.
  * -------------------------------------------------------------------------*/
 #define COH_DEFER_MAX 32
-typedef struct { int depth, n; spu_context* c[COH_DEFER_MAX]; } coh_defer_t;
+typedef struct { int depth, n; uint32_t line_wake; spu_context* c[COH_DEFER_MAX]; } coh_defer_t;   /* line_wake: g_spu_line_note */
 #ifdef _WIN32
 static __declspec(thread) coh_defer_t t_coh_defer;
 #else
@@ -323,6 +363,26 @@ static __attribute__((noinline)) void coh_defer_flush(void)
         __atomic_fetch_sub(&c->coh_wake_ref, 1, __ATOMIC_RELEASE);
     }
 }
+/* Threads asleep until a reserved line says something (libs/game/pc_line_wait.c, which sets both functions): how many there are;
+ * who of them has to be woken after a store into `line` (its stripe held); wake these (no stripe held). */
+static struct { uint32_t v; char pad[60]; } __attribute__((aligned(64))) s_line_waiters;
+uint32_t* const g_spu_line_waiters = &s_line_waiters.v;
+uint32_t (*volatile g_spu_line_note)(uint32_t line);
+void (*volatile g_spu_line_wake)(uint32_t who);
+static __attribute__((noinline)) void line_waiters_note(uint32_t line)
+{
+    uint32_t (*const f)(uint32_t) = g_spu_line_note;
+    const uint32_t who = f ? f(line) : 0;
+    if (!who) return;
+    if (t_coh_defer.depth > 0) t_coh_defer.line_wake |= who;       /* spu_lockline_unlock_mask wakes them */
+    else g_spu_line_wake(who);
+}
+static __attribute__((noinline)) void line_waiters_wake(coh_defer_t* d)
+{
+    const uint32_t who = d->line_wake;
+    d->line_wake = 0;
+    g_spu_line_wake(who);
+}
 /* The host wake for a context whose reservation a notifier just broke. */
 static inline void coh_wake(spu_context* c)
 {
@@ -345,6 +405,7 @@ static void coh_wait_unpinned(spu_context* ctx)
 
 void spu_lockline_lock_mask(uint64_t mask)
 {
+    DM1_RA(DMF_LLOCK); DM1_COUNT(DK_LL_LOCK, 1);
     if (!mask) return;
     if (ll_global()) ll_take(&g_ll_single);
     else
@@ -367,7 +428,7 @@ void spu_lockline_unlock_mask(uint64_t mask)
             mask &= mask - 1u;
         }
     coh_defer_t* d = &t_coh_defer;
-    if (--d->depth <= 0) { d->depth = 0; if (d->n) coh_defer_flush(); }
+    if (--d->depth <= 0) { d->depth = 0; if (d->n) coh_defer_flush(); if (__builtin_expect(d->line_wake != 0, 0)) line_waiters_wake(d); }
 }
 
 static ll_stripe* ll_for_read(uint32_t ea)
@@ -505,7 +566,48 @@ static __attribute__((noinline, cold)) void coh_walk_chk_note(int bad, unsigned 
                 n, s_walk_chk_brk, s_walk_chk_bad);
 }
 
+/* PS3_COH_QUICK: has anybody reserved a line of this bucket since the last look at all reservations? 0 = no; 1 to 254 = only the game's
+ * thread with that slot (+ 1); WANT_MANY = an SPU, or several. A bucket belongs to one stripe of the lock, 64 bytes of flags to each stripe.
+ *
+ *   who reserves:  1 publishes its reservation   2 full fence   3 reads the flag, and sets it if it does not cover him   4 reads the line
+ *   who stores (holds the stripe):  A stores into the line   B full fence   C reads the flag: 0, or his own: done
+ *                  D otherwise sets it to 0 (a swap: a full fence)   E walks over all reservations, breaks those on the line
+ *                  F sets the flag again if one is left in this bucket: on another line, or his own, which his stores do not break
+ *
+ * Why no reservation is wrongly kept. Say C finds nothing. Then a reserver whose step 3 comes after C reads the line after A: it has the new
+ * value and nothing to lose. One whose step 3 came before C left the flag set (or found it set), so somebody has done D since, and that was
+ * after its step 3. Its reservation was public by then (1, 2, 3 before D, E), so that walk saw it: broken, or F has set the flag again before
+ * the stripe was free, and C would have found it. Nobody else can come between D and F with a C: C, D, E and F happen under the
+ * bucket's stripe. If the walk saw an older or a newer word of that reserver, it was not reserved yet (its step 3 comes after D then, and
+ * sets the flag) or no longer. An SPU's step 4 is its second look at the stripe's count (GETLLAR in spu_channels.c): the count became odd
+ * before A, so it reads the line again.
+ * A flag that is set for nothing costs one walk. A notify without a stripe held (none today) walks and leaves the flags alone.
+ * While jobs are recorded or replayed reservations are written without these steps: then every notify walks. */
+#define WANT_MANY 255u
+static unsigned char s_want[SPU_LL_STRIPES][64] __attribute__((aligned(64)));
+static inline unsigned char* coh_want(uint32_t ea) { return &s_want[ll_stripe_of(ea)][(ea >> (SPU_COH_LINE_SHIFT + 6)) & 63u]; }
+static inline unsigned coh_want_id(int slot) { return slot >= 0 && slot < 254 ? (unsigned)slot + 1u : WANT_MANY; }
+static __attribute__((noinline, cold)) int coh_quick_init(void)
+{
+    const char* const e = getenv("PS3_COH_QUICK");
+    const int on = !(e && e[0] == '0') && !coh_walk_mode() && !getenv("SPU_PUTLLC_WHY");      /* (those two belong to the old walks) */
+    if (__atomic_exchange_n(&s_coh_quick, on, __ATOMIC_SEQ_CST) >= 0) return on;
+    fprintf(stderr, "[spu-coh] a store into a line that was reserved once %s (PS3_COH_QUICK=%d)\n",
+            on ? "looks for holders only when somebody has reserved since" : "looks at every reservation", on);
+    return on;
+}
+void spu_coh_published(uint32_t ea)
+{
+    if (!coh_quick()) return;
+    COH_HERE();
+    coh_fence();
+    unsigned char* const w = coh_want(ea);
+    if (__atomic_load_n(w, __ATOMIC_RELAXED) != WANT_MANY) __atomic_exchange_n(w, (unsigned char)WANT_MANY, __ATOMIC_SEQ_CST);
+    COH_HERE();
+}
+
 unsigned long g_spu_lr_raise = 0;
+const ps3_coh_lines_calls* g_ps3_coh_lines;       /* PS3_COH_LINES (runtime/diag/ps3_cohlines.c); NULL = off */
 
 /* A memory barrier executed on behalf of every thread of the process: when it
  * returns, each thread has passed a full barrier since this call began. The
@@ -564,7 +666,22 @@ static inline int coh_mark_once_on(void)
     const int v = __atomic_load_n(&s_coh_mark_once, __ATOMIC_RELAXED);
     return __builtin_expect(v >= 0, 1) ? v : coh_mark_once_init();
 }
-static void coh_mark_line(uint32_t ea)
+/* How many lines were ever reserved, and by whom first: each sends the main processor's stores to it down the careful path */
+static uint32_t s_lines_spu, s_lines_ppu;
+static void coh_lines_say(void)
+{
+    uint32_t pages = 0;
+    for (uint32_t p = 0; p < sizeof g_ppu_st_pmap; p++) pages += (__atomic_load_n(&g_ppu_st_pmap[p], __ATOMIC_RELAXED) >> 1) & 1u;
+    fprintf(stderr, "[coherency] at exit: %u lines on %u pages were reserved, %u of them first by an SPU, %u by a lwarx\n",
+            s_lines_spu + s_lines_ppu, pages, s_lines_spu, s_lines_ppu);
+}
+static __attribute__((noinline, cold)) void coh_line_new(uint32_t* who)
+{
+    static uint32_t said;
+    __atomic_add_fetch(who, 1u, __ATOMIC_RELAXED);
+    if (!__atomic_exchange_n(&said, 1u, __ATOMIC_RELAXED)) atexit(coh_lines_say);
+}
+static void coh_mark_line(uint32_t ea, uint32_t* who)
 {
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     /* Atomic, though the writers hold the lock-line lock: spu_coh_is_reserved
@@ -595,38 +712,7 @@ static void coh_mark_line(uint32_t ea)
       if (!(__atomic_load_n(pm, __ATOMIC_ACQUIRE) & 2u)) __atomic_fetch_or(pm, (unsigned char)2u, __ATOMIC_SEQ_CST); }
     const unsigned char was = __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s_coh_armed, 1, __ATOMIC_SEQ_CST);
-    if (!(was & bit)) {
-        extern int g_coh_slowstat; extern void coh_slow_mark(uint32_t ea, void* ra);
-        spu_process_barrier();
-        if (__builtin_expect(g_coh_slowstat, 0)) coh_slow_mark(ea, __builtin_return_address(0));
-    }
-}
-
-/* PS3_COH_SLOWSTAT=1 (diagnostic): which marked lines the lifted stores hit, and who marked them */
-int g_coh_slowstat;
-static struct { uint32_t line, n, mark_n; void* mark; } s_slow[1u << 16];
-static uint32_t slow_slot(uint32_t line) { return (line >> 7) * 2654435761u >> 16; }
-void coh_slow_mark(uint32_t ea, void* ra) { const uint32_t k = slow_slot(ea & ~127u); s_slow[k].mark = ra; s_slow[k].mark_n++; }
-void coh_slow_note(uint32_t ea, void* ra)
-{
-    static struct { uint32_t ea, n; void* ra; } w[512];
-    if ((ea & ~127u) == 0x8E4180u || (ea & ~127u) == 0x8E3880u) {
-        uint32_t i = 0; while (i < 511 && w[i].n && (w[i].ea != ea || w[i].ra != ra)) i++;
-        w[i].ea = ea; w[i].ra = ra; w[i].n++;
-    }
-    static uint64_t tot; static uint32_t page[1u << 16];
-    const uint32_t k = slow_slot(ea & ~127u); s_slow[k].line = ea & ~127u; s_slow[k].n++; page[ea >> 16]++;
-    if (++tot != 1 && tot % 200000u) return;
-    fprintf(stderr, "[coh-slow] %llu stores to marked lines; top lines:", (unsigned long long)tot);
-    for (int j = 0; j < 24; j++) { uint32_t b = 0; for (uint32_t i = 1; i < 65536u; i++) if (s_slow[i].n > s_slow[b].n) b = i;
-        fprintf(stderr, " %08X:%u", s_slow[b].line, s_slow[b].n); s_slow[b].n = 0; }
-    fprintf(stderr, " | top 64K:");
-    for (int j = 0; j < 12; j++) { uint32_t b = 0; for (uint32_t i = 1; i < 65536u; i++) if (page[i] > page[b]) b = i;
-        fprintf(stderr, " %04Xxxxx:%u", b, page[b]); page[b] = 0; }
-    fprintf(stderr, "\n[coh-slow] writers:");
-    for (int i = 0; i < 512 && w[i].n; i++) { if (w[i].n > 200) fprintf(stderr, " %08X/%p:%u", w[i].ea, w[i].ra, w[i].n); w[i].n = 1; }
-    fprintf(stderr, "\n");
-    memset(page, 0, sizeof page); for (uint32_t i = 0; i < 65536u; i++) s_slow[i].n = 0;
+    if (!(was & bit)) { spu_process_barrier(); coh_line_new(who); }
 }
 
 /* ---------------------------------------------------------------------------
@@ -680,7 +766,12 @@ static void ppu_resv_clear(uint32_t line, int except)
      * published its reservation and then read the line can miss both the
      * store and the break. A release store (RESV_DROP) orders nothing here. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&s_line_waiters.v, __ATOMIC_RELAXED) != 0, 0)) line_waiters_note(line);   /* (the same fence, the same pair) */
     const int hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_ACQUIRE);
+#ifdef DM1_DIAG
+    if (__builtin_expect(g_dm1_on > 0, 0)) { uint32_t nv = 0; for (int i = 0; i < hi; i++) nv += (uint32_t)(PSLOT_LV(i) >> 32);
+        DM1_COUNT(DK_PRC_SLOTS, hi); DM1_COUNT(DK_PRC_VALID, nv); }
+#endif
     const int wl = coh_walk_mode();
     if (__builtin_expect(wl == 1, 1)) {      /* PS3_COH_WALK_LEAN: only the slots whose byte is set */
         for (int k = 0; k * 8 < hi; k++) {
@@ -709,7 +800,8 @@ static void ppu_resv_clear(uint32_t line, int except)
 
 void spu_coh_ppu_reserve(uint32_t ea)
 {
-    coh_mark_line(ea);
+    coh_mark_line(ea, &s_lines_ppu);
+    if (PS3_COH_LINES_ON()) g_ps3_coh_lines->reserved(ea, PS3_COH_BY_LWARX, 0, __builtin_return_address(0));
     if (t_ppu_slot < 0) {
         for (int i = 0; i < SPU_COH_MAX_PPU; i++) {
             uint32_t z = 0;
@@ -746,6 +838,21 @@ void spu_coh_ppu_reserve(uint32_t ea)
      * (taskset 0x47E7E380, wid 3) -- the title never left its loading screen.
      * The matching fence on the writer side is in ppu_resv_clear. */
     __atomic_store_n(&s_ppu_resv[t_ppu_slot].lv, (uint64_t)(ea & ~127u) | (1ull << 32), __ATOMIC_SEQ_CST);
+    if (coh_quick()) {                                 /* the flag: see s_want */
+        COH_HERE();
+#if !defined(__x86_64__) && !defined(_M_X64)
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);       /* (there the store above is a swap, and that is a full fence) */
+#endif
+        unsigned char* const w = coh_want(ea);
+        const unsigned id = coh_want_id(t_ppu_slot), is = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (is != id && is != WANT_MANY) {
+            unsigned char none = 0;
+            if (is || !__atomic_compare_exchange_n(w, &none, (unsigned char)id, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                __atomic_exchange_n(w, (unsigned char)WANT_MANY, __ATOMIC_SEQ_CST);
+        }
+        COH_HERE();
+        return;
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
@@ -784,7 +891,10 @@ void spu_coh_ppu_thread_exit(void)
 
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
-    coh_mark_line(ea);
+    coh_mark_line(ea, &s_lines_spu);
+    if (PS3_COH_LINES_ON())
+        g_ps3_coh_lines->reserved(ea, ctx ? PS3_COH_BY_SPU : PS3_COH_BY_PC, ctx ? (uint32_t)ctx->image_id << 18 | ((uint32_t)ctx->pc & 0x3FFFFu) : 0u,
+                               __builtin_return_address(0));
 
     if (!ctx) return;
     /* Already a member anywhere? Look at every slot before taking a free one:
@@ -905,6 +1015,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 
 int spu_coh_is_reserved(uint32_t addr)
 {
+    DM1_COUNT(DK_COH_TEST, 1);
     if (!__atomic_load_n(&s_coh_armed, __ATOMIC_ACQUIRE)) return 0;
     uint32_t line = addr >> SPU_COH_LINE_SHIFT;
     return (__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u;
@@ -933,9 +1044,68 @@ static inline int coh_resv_break_chk(spu_context* c, uint32_t line, int slot, un
     return 1;
 }
 
+/* PS3_COH_LINES: who holds a reservation on the line that was just stored, and does the notify under way take one away? The look comes first,
+ * under the line's lock and behind the fence every notify begins with; g_spu_lr_raise would count other lines, too. */
+static __attribute__((noinline, cold)) void coh_lines_count(uint32_t ea, int kind, const void* ra, int except, const void* self)
+{
+    const uint32_t line = ea & ~127u;
+    unsigned spus = 0, threads = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int i = 0, hi = COH_CTX_HI(); i < hi; i++) {
+        spu_context* const c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+        const uint64_t v = c && (const void*)c != self ? SPU_RESV_LOAD(c) : 0;
+        spus += v >> 32 && ((uint32_t)v & ~127u) == line;
+    }
+    for (int i = 0, hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_ACQUIRE); i < hi; i++) {
+        const uint64_t v = i == except ? 0 : PSLOT_LV(i);
+        threads += v >> 32 && (uint32_t)v == line;
+    }
+    g_ps3_coh_lines->note(ea, kind, ra, spus, threads, __atomic_load_n(&s_line_waiters.v, __ATOMIC_RELAXED) != 0);
+}
+
+/* PS3_COH_QUICK, steps D to F of s_want: `except` is the slot of the game's thread that stores, `self` the SPU that does */
+static __attribute__((noinline)) void coh_walk(uint32_t line, unsigned char* w, int except, const void* self)
+{
+    const int alone = t_coh_defer.depth > 0;           /* the stripe is held */
+    int left = 0;
+    if (alone) __atomic_exchange_n(w, (unsigned char)0, __ATOMIC_SEQ_CST);
+    COH_HERE();
+    for (int i = 0, hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_ACQUIRE); i < hi; i++) {
+        uint64_t v = PSLOT_LV(i);
+        if (!(v >> 32) || coh_want((uint32_t)v) != w) continue;
+        if (i == except || (uint32_t)v != line ||
+            !__atomic_compare_exchange_n(&s_ppu_resv[i].lv, &v, v & 0xFFFFFFFFull, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) left = 1;
+    }
+    for (int i = 0, hi = COH_CTX_HI(); i < hi; i++) {
+        spu_context* const c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+        const uint64_t v = c ? SPU_RESV_LOAD(c) : 0;
+        if (!(v >> 32) || coh_want((uint32_t)v) != w) continue;
+        if ((const void*)c == self || !spu_resv_break(c, line)) { left = 1; continue; }
+        spu_ev_raise(c, SPU_EVENT_LR);                 /* lost: its PUTLLC must fail, and it may be asleep until then */
+        __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);
+        coh_wake(c);
+    }
+    COH_HERE();
+    if (left && alone) __atomic_store_n(w, (unsigned char)WANT_MANY, __ATOMIC_RELEASE);
+}
+static inline void coh_notify_quick(uint32_t line, int except, const void* self)
+{
+    COH_HERE();
+    coh_fence();                                       /* the caller's store into the line first, for the sleepers' half of the pair as well */
+    if (__builtin_expect(__atomic_load_n(&s_line_waiters.v, __ATOMIC_RELAXED) != 0, 0)) line_waiters_note(line);
+    unsigned char* const w = coh_want(line);
+    const unsigned is = __atomic_load_n(w, __ATOMIC_RELAXED);
+    if ((is == 0 || (except >= 0 && is != WANT_MANY && is == coh_want_id(except))) && __builtin_expect(t_coh_defer.depth > 0, 1)) return;
+    coh_walk(line, w, except, self);
+}
+#define COH_QUICK_NOW() (coh_quick() && !__builtin_expect(g_spu_jobrec_mode, 0))
+
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
+    DM1_COUNT(DK_NOTIFY_EXC, 1);
+    if (PS3_COH_LINES_ON()) coh_lines_count(ea, PS3_COH_OTHER, __builtin_return_address(0), -1, self);
     uint32_t line = ea & ~127u;
+    if (COH_QUICK_NOW()) { coh_notify_quick(line, -1, self); return; }
     ppu_resv_clear(line, -1);
     const int hi = COH_CTX_HI();
     const int wl = g_spu_jobrec_mode ? 0 : coh_walk_mode();   /* PS3_COH_WALK_LEAN (the recorder: the old walk) */
@@ -957,6 +1127,9 @@ static void notify_spus(uint32_t line);
 
 void spu_coh_notify_write(uint32_t ea)
 {
+    DM1_COUNT(DK_NOTIFY, 1);
+    if (PS3_COH_LINES_ON()) coh_lines_count(ea, PS3_COH_OTHER, __builtin_return_address(0), -1, NULL);
+    if (COH_QUICK_NOW()) { coh_notify_quick(ea & ~127u, -1, NULL); return; }
     ppu_resv_clear(ea & ~127u, -1);
     notify_spus(ea & ~127u);
 }
@@ -964,6 +1137,9 @@ void spu_coh_notify_write(uint32_t ea)
 /* A store by the current PPU thread: its own reservation survives it. */
 void spu_coh_notify_write_from_ppu(uint32_t ea)
 {
+    DM1_RA(DMF_NOTIFY_PPU); DM1_COUNT(DK_NOTIFY_PPU, 1);
+    if (PS3_COH_LINES_ON()) coh_lines_count(ea, PS3_COH_STORE, __builtin_return_address(0), t_ppu_slot, NULL);
+    if (COH_QUICK_NOW()) { coh_notify_quick(ea & ~127u, t_ppu_slot, NULL); return; }
     ppu_resv_clear(ea & ~127u, t_ppu_slot);
     notify_spus(ea & ~127u);
 }
@@ -971,6 +1147,11 @@ void spu_coh_notify_write_from_ppu(uint32_t ea)
 static void notify_spus(uint32_t line)
 {
     const int hi = COH_CTX_HI();
+#ifdef DM1_DIAG
+    if (__builtin_expect(g_dm1_on > 0, 0)) { uint32_t nn = 0, nv = 0;
+        for (int i = 0; i < hi; i++) { spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE); if (c) { nn++; nv += (uint32_t)(SPU_RESV_LOAD(c) >> 32); } }
+        DM1_COUNT(DK_NS_CTX, hi); DM1_COUNT(DK_NS_NONNULL, nn); DM1_COUNT(DK_NS_VALID, nv); }
+#endif
     const int wl = g_spu_jobrec_mode ? 0 : coh_walk_mode();   /* PS3_COH_WALK_LEAN (the recorder: the old walk) */
     unsigned nbrk = 0; int bad = 0;
     for (int i = 0; i < hi; i++) {

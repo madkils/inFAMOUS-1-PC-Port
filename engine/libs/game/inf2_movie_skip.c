@@ -25,8 +25,13 @@
  * In-world TV feeds (movies/tv) are never touched.
  *
  * PS3_MOVIE_SKIP=0 turns it off (default 1). Each skip logs "[movie] skipped <name> at <t> s".
+ * PS3_MOVIE_SKIP_AUTO=<text> (default: none; for test runs): a movie with <text> in its file name ends as soon as it plays, with
+ * nothing held.
+ *
+ * Another title with the same streaming manager gives its own places with inf2_movie_install_at (include/ps3emu/inf2_movie.h).
  */
 #include "../../runtime/ppu/ppu_context.h"
+#include "ps3emu/inf2_movie.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -55,6 +60,9 @@ typedef struct {
     unsigned long long t_open;
     int done;               /* skipped (or no request found): no second try */
 } ms_movie;
+
+static inf2_movie_at s_at = { { 0x0099FE4Cu, 0x009AC698u }, 64, 68, 28, 68, 88 };   /* inFAMOUS 2: the manager, two of its TOC slots */
+void inf2_movie_install_at(const inf2_movie_at* at) { if (at) s_at = *at; }
 
 static ms_movie s_mv[MS_MAX] = { { -1 }, { -1 }, { -1 }, { -1 }, { -1 }, { -1 }, { -1 }, { -1 } };
 static volatile int s_nopen;            /* cutscene movies open now */
@@ -88,6 +96,8 @@ static int ms_enabled(void)
 
 void inf2_movie_skip_set_refresh(void (*fn)(void)) { s_refresh = fn; }
 int inf2_movie_open_now(void) { return s_nopen > 0 && ms_enabled(); }
+/* a cutscene movie is open, skippable or not: the wide picture's bars (GitHub #213, rsx_draw_engine.c) */
+int inf2_movie_playing(void) { return s_nopen > 0; }
 
 static uint32_t le32(const unsigned char* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 
@@ -97,14 +107,15 @@ static uint32_t ms_rd(uint32_t a) { uint32_t v; memcpy(&v, vm_base + a, 4); retu
 /* ppu_fs.cpp: a guest file was opened (fd) / closed */
 void inf2_movie_note_open(int fd, const char* gpath, const char* hpath)
 {
-    if (!ms_enabled() || !gpath || !strstr(gpath, "movies/cutscene/")) return;
+    if (!gpath || !strstr(gpath, "movies/cutscene/")) return;
     const size_t n = strlen(gpath);
     if (n < 4 || strcmp(gpath + n - 4, ".bik") != 0) return;
     unsigned char hd[44] = { 0 };
     FILE* f = fopen(hpath, "rb");
     if (f) { if (fread(hd, 1, sizeof hd, f) != sizeof hd) memset(hd, 0, sizeof hd); fclose(f); }
     ms_lock();
-    for (int i = 0; i < MS_MAX; i++) {
+    int i = 0;
+    for (; i < MS_MAX; i++) {
         if (s_mv[i].fd != -1) continue;
         ms_movie* m = &s_mv[i];
         memset(m, 0, sizeof *m);
@@ -120,6 +131,7 @@ void inf2_movie_note_open(int fd, const char* gpath, const char* hpath)
         s_nopen++;
         break;
     }
+    if (i == MS_MAX) { static int said; if (!said) { said = 1; fprintf(stderr, "[movie] %d movies open at once: the next ones cannot be skipped\n", MS_MAX); } }
     ms_unlock();
     if (s_refresh) s_refresh();
 }
@@ -135,44 +147,44 @@ void inf2_movie_note_close(int fd)
 }
 
 /* The request playing movie m (its Bink handle carries the file's width, height and frame count), cancelled
- * the way cancel_request does it. Returns 1 when cancelled; *frame = the handle's FrameNum. */
-static int ms_cancel(const ms_movie* m, uint32_t* frame)
+ * the way cancel_request does it. Returns 1 when cancelled; *frame = the handle's FrameNum. quiet: no log when there is none. */
+static int ms_cancel(const ms_movie* m, uint32_t* frame, int quiet)
 {
-    static const uint32_t kMgrPtr[2] = { 0x0099FE4Cu, 0x009AC698u };   /* the manager, two of its TOC slots */
+    const uint32_t* const kMgrPtr = s_at.mgr_ptr;
     for (int k = 0; k < 2; k++) {
         const uint32_t mgr = ms_rd(kMgrPtr[k]);
         if (!ms_guest_ok(mgr)) continue;
-        const uint32_t arr = ms_rd(mgr + 64), cnt = ms_rd(mgr + 68);
+        const uint32_t arr = ms_rd(mgr + s_at.arr), cnt = ms_rd(mgr + s_at.cnt);
         if (!ms_guest_ok(arr) || cnt > 4096u) continue;
         for (uint32_t i = 0; i < cnt; i++) {
             const uint32_t rq = ms_rd(arr + 4u * i);
             if (!ms_guest_ok(rq)) continue;
-            const uint32_t hb = ms_rd(rq + 68);
+            const uint32_t hb = ms_rd(rq + s_at.bink);
             if (!ms_guest_ok(hb)) continue;
             if (ms_rd(hb) != m->w || ms_rd(hb + 4) != m->h || ms_rd(hb + 8) != m->frames) continue;
-            if (ms_rd(rq + 28) > 4u) continue;   /* already finished */
+            if (ms_rd(rq + s_at.state) > 4u) continue;   /* already finished */
             *frame = ms_rd(hb + 12);
             uint32_t want = 0;
             const uint32_t cancel = __builtin_bswap32((uint32_t)-132);
-            __atomic_compare_exchange_n((uint32_t*)(vm_base + rq + 88), &want, cancel, 0,
+            __atomic_compare_exchange_n((uint32_t*)(vm_base + rq + s_at.error), &want, cancel, 0,
                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             return 1;
         }
     }
     /* nothing matched: what the requests hold, for the next look (once per run) */
     static int said;
-    if (said++) return 0;
+    if (quiet || said++) return 0;
     for (int k = 0; k < 2; k++) {
         const uint32_t mgr = ms_rd(kMgrPtr[k]);
         if (!ms_guest_ok(mgr)) { fprintf(stderr, "[movie]   manager %08X: %08X (not a pointer)\n", kMgrPtr[k], mgr); continue; }
-        const uint32_t arr = ms_rd(mgr + 64), cnt = ms_rd(mgr + 68);
+        const uint32_t arr = ms_rd(mgr + s_at.arr), cnt = ms_rd(mgr + s_at.cnt);
         fprintf(stderr, "[movie]   manager %08X -> %08X: %u requests at %08X\n", kMgrPtr[k], mgr, cnt, arr);
         if (!ms_guest_ok(arr) || cnt > 4096u) continue;
         for (uint32_t i = 0; i < cnt && i < 64; i++) {
             const uint32_t rq = ms_rd(arr + 4u * i);
             if (!ms_guest_ok(rq)) continue;
-            const uint32_t hb = ms_rd(rq + 68);
-            fprintf(stderr, "[movie]   rq %08X state %u err %d +68 %08X", rq, ms_rd(rq + 28), (int)ms_rd(rq + 88), hb);
+            const uint32_t hb = ms_rd(rq + s_at.bink);
+            fprintf(stderr, "[movie]   rq %08X state %u err %d +%u %08X", rq, ms_rd(rq + s_at.state), (int)ms_rd(rq + s_at.error), s_at.bink, hb);
             if (ms_guest_ok(hb))
                 for (int j = 0; j < 8; j++) fprintf(stderr, " %08X", ms_rd(hb + 4u * j));
             fprintf(stderr, "\n");
@@ -182,13 +194,27 @@ static int ms_cancel(const ms_movie* m, uint32_t* frame)
 }
 
 #ifdef _WIN32
+int ps3_pad_host_vk_down(unsigned vk);   /* libs/input/cellPad.c (#171): -1 = not available */
+int ps3_pad_host_focused(void);
 static int ms_keys_down(void)   /* MS_G_ENTER / ESC / SPACE, or -1 */
 {
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    if (!fg) return -1;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid != GetCurrentProcessId()) return -1;
+    /* (#171) on the pad read (the main thread): the focus watcher's value and the raw input keys when
+     * there are, so no window-manager call here (a system-wide stall caught such calls for 200-300 ms) */
+    const int f = ps3_pad_host_focused();
+    if (!f) return -1;
+    if (f < 0) {
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (!fg) return -1;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid != GetCurrentProcessId()) return -1;
+    }
+    if (ps3_pad_host_vk_down(VK_RETURN) >= 0) {
+        if (ps3_pad_host_vk_down(VK_RETURN) > 0) return MS_G_ENTER;
+        if (ps3_pad_host_vk_down(VK_ESCAPE) > 0) return MS_G_ESC;
+        if (ps3_pad_host_vk_down(VK_SPACE) > 0) return MS_G_SPACE;
+        return -1;
+    }
     if (GetAsyncKeyState(VK_RETURN) & 0x8000) return MS_G_ENTER;
     if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) return MS_G_ESC;
     if (GetAsyncKeyState(VK_SPACE) & 0x8000) return MS_G_SPACE;
@@ -225,6 +251,23 @@ int inf2_movie_skip_ring(float* fill, float* alpha, int* glyph)
     return 1;
 }
 
+/* PS3_MOVIE_SKIP_AUTO: an open movie with that text in its name ends as soon as its request holds the Bink handle (the file
+ * opens a moment earlier: tried again at every pad read until then). Under ms_lock. */
+static void ms_auto_skip(void)
+{
+    static const char* text;
+    if (!text) { text = getenv("PS3_MOVIE_SKIP_AUTO"); if (!text) text = ""; }
+    if (!*text) return;
+    for (int i = 0; i < MS_MAX; i++) {
+        ms_movie* m = &s_mv[i];
+        uint32_t frame = 0;
+        if (m->fd == -1 || m->done || !m->frames || !strstr(m->name, text) || !ms_cancel(m, &frame, 1)) continue;
+        m->done = 1;
+        fprintf(stderr, "[movie] skipped %s by PS3_MOVIE_SKIP_AUTO at frame %u of %u\n", m->name, frame, m->frames);
+        fflush(stderr);
+    }
+}
+
 /* cellPad.c: port 0's buttons as the game gets them (digital1 | digital2 << 8), once per cellPadGetData.
  * Returns the buttons to keep from the game (the ones that just skipped, until they are let go). */
 uint16_t inf2_movie_skip_pad(uint16_t buttons)
@@ -243,6 +286,7 @@ uint16_t inf2_movie_skip_pad(uint16_t buttons)
     const int mouse = s_mouse_down;
     const int down = pb != 0 || key >= 0 || mouse;
     ms_lock();
+    ms_auto_skip();
     int pick = -1;
     for (int i = 0; i < MS_MAX; i++)   /* the oldest open movie still playing: the one on screen */
         if (s_mv[i].fd != -1 && !s_mv[i].done && (pick < 0 || s_mv[i].t_open < s_mv[pick].t_open)) pick = i;
@@ -265,7 +309,7 @@ uint16_t inf2_movie_skip_pad(uint16_t buttons)
     ms_movie* m = &s_mv[pick];
     m->done = 1;
     uint32_t frame = 0;
-    const int ok = ms_cancel(m, &frame);
+    const int ok = ms_cancel(m, &frame, 0);
     const double t = m->rate ? (double)frame * (double)(m->rate_div ? m->rate_div : 1) / (double)m->rate
                              : (double)(now - m->t_open) / 1e6;
     if (ok)

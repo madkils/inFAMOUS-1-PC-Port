@@ -43,10 +43,16 @@ typedef struct {
     u32 pipeline, fbf_applied; int pipe_fixed; const rsx_fp_constant_block* fp_constants;
     rsx_be_render_state rs;
     u8* fpb; u32 fpb_bytes, fpb_cap, fpb_win; float fpb_wpos; const rsx_fp_constant_block* fpb_src;   /* the fragment block, built once */
+    u32 fpb_ver;   /* another number whenever it was built again */
     eng_zsnap_notes zsn;   /* (M3) units that read the depth buffer as colour: re-checked at each native draw */
     u8 skin, raw_n;   /* (small spoons 2) a GPU-skinned owned mesh's material: the twin pipeline and its raw slots; */
     u64 raw_lhash;    /* the slots' layout hash (the mesh's data is kept per mesh and layout: nps_mesh) */
     rsx_be_raw_attr raw_attr[RSX_DSP_NUM_VERTEX_ATTR];
+    /* (pc_draws) the rows its program reads (object, literals), its order classes (without / with a polygon offset),
+     * and its place in the batch pcd_ser: material and pipeline rank, its literals' rows in the pool */
+    u16 pcd_lo, pcd_ln, pcd_hf, pcd_hn; u32 pcd_cls[2], pcd_ser, pcd_rank, pcd_prank, pcd_hi, pcd_hgen, pcd_fp, pcd_fpn, pcd_fpv; u64 pcd_lay;
+    /* (pc_draws_mats.inc) 1: every unit is a plain guest texture: these entries of the texture table, with these numbers */
+    u32 town, tix[RSX_BE_MAX_TEXTURES], tver[RSX_BE_MAX_TEXTURES];
 } np_mat;
 typedef struct {
     u64 key;
@@ -57,9 +63,32 @@ typedef struct {
     u32 frame;                            /* last drawn or captured (the bucket's LRU) */
     u32 own;                              /* (M1) == s_own_gen: owned, its pages report writes (no per-draw proof) */
     u32 btag;                             /* (M1 step 2) != 0: its buffers are still the caches' (np_bref_fire clears it) */
+    u32 pcd_ser, pcd_rank;                /* (pc_draws) its rank in the batch pcd_ser */
 } np_mesh;
 static np_mat* s_npm;
 static np_mesh* s_npe;
+/* (render spoons 4, 2026-12-05) PS3_PC_NP_GROW (default 1; 0 = before): the material table (16,384 x 4-way) was full in
+ * flight (60-65k evictions a run, 2.8-6.8k of a material drawn in the last 30 frames) and the skinned-mesh table
+ * (8,192) in the m04 crowd. Both now start from RAM and DOUBLE (rehashed, up to a RAM share) when a store would throw
+ * out an entry drawn in the last 30 frames; the old eviction (least recently drawn) stays for the cap. */
+static u32 s_npm_n = NP_MAT_N, s_npm_cap = NP_MAT_N, s_npm_used;   /* used: ways ever filled */
+/* The materials themselves live in a pool of fixed chunks that never moves (a material is ~1.3 KB): the table holds
+ * keys and pool indexes only, so doubling it rehashes 12 bytes an entry (a copy of the materials cost 8-34 ms) */
+#define NPM_CHUNK 4096u
+static np_mat** s_npmc;   /* the pool's chunks */
+static u32* s_npmi;       /* the pool index of each way (valid while its key is) */
+static u32 s_npm_pool;    /* pool entries handed out */
+static np_mat s_npm_spare;   /* a store when the pool could not grow (never found again) */
+static inline np_mat* npm_at(u32 i) { return &s_npmc[i / NPM_CHUNK][i % NPM_CHUNK]; }
+static u32 npm_new(void)
+{
+    const u32 c = s_npm_pool / NPM_CHUNK;
+    if (c > s_npm_cap / NPM_CHUNK) return ~0u;
+    if (!s_npmc[c] && !(s_npmc[c] = (np_mat*)calloc(NPM_CHUNK, sizeof(np_mat)))) return ~0u;
+    return s_npm_pool++;
+}
+static int s_np_grow = -1;
+static struct { u64 pass_ev, pass_hot, pass_grow, mat_ev, mat_hot, mat_grow, nps_ev, nps_hot, nps_grow; } s_nsp;   /* [spoonfix] */
 static u64* s_npmk; static u64* s_npek;   /* the keys of s_npm / s_npe, by index (0: empty) */
 /* ---- (M1 step 2, 2026-11-28) meshes own their buffers (PS3_PC_NP_OWNBUF, default 1; 0 = before; 2 = check) -----
  * Each mesh that draws from an index-cache / vertex-cache entry's GPU buffer has a node on that entry's list
@@ -122,8 +151,8 @@ static void npb_link(u32* head, u32 mi, u32 tag)
 static void npb_restart(void)              /* the tags wrapped (~4e9 captures): every list and btag from nothing */
 {
     for (u32 i = 0; i < NP_MESH_N; i++) s_npe[i].btag = 0;
-    for (u32 i = 0; i < ENG_VC_SIZE; i++) s_vc[i].bref = 0;
-    for (u32 i = 0; i < ENG_IC_SIZE; i++) s_ic[i].bref = 0;
+    for (u32 i = 0; i < s_vc_n; i++) s_vc[i].bref = 0;
+    for (u32 i = 0; i < s_ic_n; i++) s_ic[i].bref = 0;
     s_npb_n = s_npb_free = s_npb_live = 0; s_npb_tag = 0;
 }
 /* a mesh just captured from these entries' buffers: it owns them until they end */
@@ -147,16 +176,27 @@ static struct {
     u32 pipeline; u64 tex_sig; u32 dyn[6]; int dyn_poly, dyn_clamp;
     /* the texture registers' hash, cached per texture generation */
     u32 tgen; u64 tex_hash;
-    float xf[8]; int xf_ok;               /* the viewport transform of this list's pass (jitter included) */
+    float xf[8]; int xf_ok, xf_jit;               /* the viewport transform of this list's pass (jitter included) */
     int full;                             /* a kept pass: the first native draw binds targets, viewport, HUD flag, all */
     int hud_v; u32 hud_w;
+    const void* last_m;                   /* (drawpath) the material of the list's previous draw when it was a native one */
 } s_np;
+static u32 s_np_pser;                     /* (pc_draws) counts what s_np's pass was set to */
+/* (drawpath, 2026-12-09) PS3_PC_DRAWRUN (default 1; 0 = before): a native draw of the same material as the list's
+ * previous native draw, with nothing else changed (no rebuilt fragment block, no recheck, the same pipeline, textures
+ * and dynamic-state registers), goes to the backend's draw_run_append: appended to the open merged run of that
+ * material (PS3_PC_DMERGE's indirect-count draw, vk_drawrun.inc) with only its transform rows and buffer offsets --
+ * no binds, no constant-window search, no recorded Vulkan command. The backend checks its own side and says no
+ * (nothing done) when the run is not open: then the draw goes the normal way below. */
+static int s_drun = -1;
+static u64 s_drun_n[3];   /* appended, tried and refused by the backend, same material but something changed */
 /* The passes seen this frame (their lists' first engine draws): a later list on the same pass starts on it. */
 #define NP_PASS_N 16384u   /* (M3, 2026-11-29) was 1024 direct-mapped: ~600 live pass keys (double-buffered targets alternate) collided ~150 times a frame, each a list starting on an engine draw */
 typedef struct {
     u64 key; u32 frame, surf_gen, zgen;
     u32 targets[RSX_BE_MAX_COLOR_TARGETS], n_targets, zslot, tkq, nbumps, bumps[8];
     rsx_dsp_surface sf; rsx_dsp_viewport vpt; int hud_v; u32 hud_w;
+    u32 zmove;  /* (PS3_PC_NP_ZMOVE=2) 0x0A28 when it was kept */
     u64 tsig;   /* (small spoons 7) its own target / depth / stamped slots as they were (np_pass_tsig) */
 } np_pass;
 /* (small spoons 7) PS3_PC_NP_TSIG (default 1): a kept pass whose own slots still hold the same targets (handle, address,
@@ -186,12 +226,82 @@ static u64 np_pass_tsig(const u32* targets, u32 n, u32 zslot, const u32* bumps, 
     #undef TS_MIX
     return h ? h : 1u;
 }
-static np_pass s_npps[NP_PASS_N];
+/* (render spoons 3, 2026-12-05) PS3_PC_NP_PASSHASH (default 1; 0 = before): the table was direct-mapped by
+ * (key ^ key >> 32) & 16383, so two live passes in one slot threw each other out 1-3 times EVERY frame on every route
+ * at under 7% fill (the census: 28k in the fly run), and each such list started on an engine draw. Now a key is looked
+ * for in a window of NPP_WIN slots; a store takes an empty slot of the window or its least recently stored one, and
+ * the table doubles (rehashed) instead of throwing out a pass stored in the last 2 frames or past half full. */
+static np_pass s_npps_fixed[NP_PASS_N];
+static np_pass* s_npps = s_npps_fixed;
+static u32 s_npps_n = NP_PASS_N, s_npps_used;
+static int s_np_passhash = -1;
+#define NPP_WIN 8u
+static void np_passhash_init(void)
+{
+    const char* e = getenv("PS3_PC_NP_PASSHASH"); s_np_passhash = !(e && *e == '0');
+    if (s_np_passhash) {
+        np_pass* t = (np_pass*)calloc(4096u, sizeof(np_pass));
+        if (t) { s_npps = t; s_npps_n = 4096u; } else s_np_passhash = 0;
+    }
+    fprintf(stderr, "[spoonfix] native pass table (PS3_PC_NP_PASSHASH=%d): %u slots%s\n", s_np_passhash, s_npps_n,
+            s_np_passhash ? ", a window of 8, doubles before it throws out a live pass" : ", direct-mapped");
+}
+static int np_pass_grow(void)
+{
+    const u32 n2 = s_npps_n * 2u;
+    if (n2 > (1u << 18)) return 0;
+    np_pass* t = (np_pass*)calloc(n2, sizeof(np_pass));
+    if (!t) return 0;
+    u32 used = 0;
+    for (u32 i = 0; i < s_npps_n; i++) {
+        const np_pass* c = &s_npps[i];
+        if (!c->key) continue;
+        const u32 h = (u32)(c->key ^ (c->key >> 32));
+        np_pass* v = NULL;
+        for (u32 j = 0; j < NPP_WIN; j++) { np_pass* q = &t[(h + j) & (n2 - 1u)]; if (!q->key) { v = q; break; } if (!v || q->frame < v->frame) v = q; }
+        if (!v->key) used++;
+        *v = *c;
+    }
+    if (s_npps != s_npps_fixed) free(s_npps);
+    s_npps = t; s_npps_n = n2; s_npps_used = used; s_nsp.pass_grow++;
+    return 1;
+}
+/* The pass slot for a key: found (any mode), or (make) the slot to store it in; NULL = not found (window mode). Old
+ * mode: the key's one slot, whatever it holds (the callers compare the key). */
+static np_pass* np_pass_slot(u64 key, int make)
+{
+    if (__builtin_expect(s_np_passhash < 0, 0)) np_passhash_init();
+    const u32 h = (u32)(key ^ (key >> 32));
+    if (!s_np_passhash) {
+        np_pass* c = &s_npps[h & (NP_PASS_N - 1u)];
+        if (make && c->key && c->key != key) { s_nsp.pass_ev++; if (c->frame + 30u >= g.frames) s_nsp.pass_hot++; }
+        return c;
+    }
+    for (;;) {
+        const u32 m = s_npps_n - 1u;
+        np_pass* v = NULL;
+        for (u32 i = 0; i < NPP_WIN; i++) {
+            np_pass* c = &s_npps[(h + i) & m];
+            if (c->key == key) return c;
+            if (!make) continue;
+            if (!c->key) { if (!v || v->key) v = c; }
+            else if (!v || (v->key && c->frame < v->frame)) v = c;
+        }
+        if (!make) return NULL;
+        if (v->key && (v->frame + 2u >= g.frames || s_npps_used >= s_npps_n / 2u) && np_pass_grow()) continue;
+        if (v->key) { s_nsp.pass_ev++; if (v->frame + 30u >= g.frames) s_nsp.pass_hot++; } else s_npps_used++;
+        memset(v, 0, sizeof *v);
+        return v;
+    }
+}
 static u64 s_nppn[8];   /* [6] passes kept good by their own slots (tables moved elsewhere) */   /* lists started on a kept pass, lists whose first draw went to the engine, kept passes stored */
 /* native draws, declined: off/pass/conditions, material missing, material stale, mesh missing, mesh stale;
  * captures: materials, meshes, refused */
 static u64 s_npn[12];
 static u64 s_nprf[5];   /* (M3 diag) material captures refused, by reason */
+/* the play log: how many draws went the engine's way so far, by reason: [0] pass or conditions, [1] no material yet, [2] material stale,
+ * [3] no mesh yet, [4] mesh stale (any thread; a race costs a count) */
+void rsx_pcr_native_declined(unsigned long long o[5]) { for (int i = 0; i < 5; i++) o[i] = __atomic_load_n(&s_npn[i], __ATOMIC_RELAXED); }
 static int s_ntv_site[16]; static u64 s_ntv_cnt[16]; static u32 s_ntv_n;   /* textures not ok: by site */
 
 /* PS3_PC_NATIVE_STATS=1: rdtsc per stage of a native draw ([pcr-native] stages line): 0 keys+material, 1 mesh key+proof,
@@ -199,23 +309,68 @@ static int s_ntv_site[16]; static u64 s_ntv_cnt[16]; static u32 s_ntv_n;   /* te
  * 7 after; 8 list ops applied (rsx_pcr_lists.c), 9 engine draws of lists */
 int g_np_stats = -1;
 u64 g_nst[12], g_nst_n;
-#define NPT(k) do { if (__builtin_expect(g_np_stats > 0, 0)) { const u64 _t = __builtin_ia32_rdtsc(); g_nst[k] += _t - _np_t; _np_t = _t; } } while (0)
+u64 g_nsk[16];   /* (skin-store) the same stages for skinned draws alone (0-7), 8 their number, 9 set_skin, 10-12 skinned lists: whole, number, pick-up */
+#define NPT(k) do { if (__builtin_expect(g_np_stats > 0, 0)) { const u64 _t = __builtin_ia32_rdtsc(); g_nst[k] += _t - _np_t; if (skin) g_nsk[k] += _t - _np_t; _np_t = _t; } } while (0)
 static inline int np_on(void) { return (rsx_pcr_mask() & 12) == 12 && s_dl_on > 0 && s_fd_on > 0; }
 static int np_init(void)
 {
     static int done;
     if (done) return s_npm && s_npe;
     done = 1;
-    s_npm = (np_mat*)calloc(NP_MAT_N, sizeof(np_mat));
+    { const char* e = getenv("PS3_PC_NP_GROW"); s_np_grow = !(e && *e == '0'); }
+    if (s_np_grow) {   /* (render spoons 4) start: a 1/256 share of RAM (16 GB -> 32,768); cap: 1/32 (at most 1M) */
+        const u64 ram = eng_ram_bytes();
+        s_npm_n = eng_pow2_floor(ram / 256u / sizeof(np_mat), NP_MAT_N, 1u << 20);
+        s_npm_cap = eng_pow2_floor(ram / 32u / sizeof(np_mat), s_npm_n, 1u << 20);
+    }
+    s_npmc = (np_mat**)calloc(s_npm_cap / NPM_CHUNK + 2u, sizeof(np_mat*));
+    s_npm = s_npmc ? (s_npmc[0] = (np_mat*)calloc(NPM_CHUNK, sizeof(np_mat))) : NULL;   /* also the "on" mark */
+    s_npmi = (u32*)calloc(s_npm_n, sizeof(u32));
     s_npe = (np_mesh*)calloc(NP_MESH_N, sizeof(np_mesh));
-    s_npmk = (u64*)calloc(NP_MAT_N, sizeof(u64)); s_npek = (u64*)calloc(NP_MESH_N, sizeof(u64));
+    s_npmk = (u64*)calloc(s_npm_n, sizeof(u64)); s_npek = (u64*)calloc(NP_MESH_N, sizeof(u64));
+    if (!s_npmi) { free(s_npm); s_npm = NULL; }
     { const char* e = getenv("PS3_PC_NP_VCHIT"); s_np_vchit = !(e && *e == '0'); }
     { const char* e = getenv("PS3_PC_NP_CURVAL"); s_np_curval = e && *e == '1'; }
     if (!s_npmk || !s_npek) { free(s_npm); free(s_npe); s_npm = NULL; s_npe = NULL; }
     npb_init();
     fprintf(stderr, "[pcr-native] native executor: %s (materials %u x %.1f KB, meshes %u, %u-way)\n",
-            s_npm && s_npe ? "on" : "NO MEMORY: off", NP_MAT_N, sizeof(np_mat) / 1024.0, NP_MESH_N, NP_WAYS);
+            s_npm && s_npe ? "on" : "NO MEMORY: off", s_npm_n, sizeof(np_mat) / 1024.0, NP_MESH_N, NP_WAYS);
+    fprintf(stderr, "[spoonfix] native materials (PS3_PC_NP_GROW=%d): %u to start, grow to %u (%.0f MB) when a store would "
+            "throw out one drawn in the last 30 frames\n", s_np_grow, s_npm_n, s_npm_cap, (double)s_npm_cap * sizeof(np_mat) / 1048576.0);
     return s_npm && s_npe;
+}
+/* (hitch20) At each present of the title: the executor's tables are made there and their pages touched, 1 MB a frame, not by
+ * the first frame of the world (each page's first touch is a fault and 4 KB of zeroing, thousands of them in that one
+ * frame). The drawing thread owns the tables, so nothing else can be writing them. PS3_PC_NP_AHEAD=0: at first use. */
+static void np_ahead(void)
+{
+    static int st;                                  /* 0 the title runs, 1 touching, 2 done */
+    static u32 at, part;
+    static u64 bytes;
+    if (__builtin_expect(st == 2, 1)) return;
+    if (!st) {
+        const char* e = getenv("PS3_PC_NP_AHEAD");
+        if ((e && *e == '0') || g.guest_draws >= 600u) { st = 2; return; }
+        if (g.frames < 90u || !np_on()) return;
+        if (!np_init()) { st = 2; return; }
+        st = 1;
+        return;
+    }
+    if (g.guest_draws >= 600u) { st = 2; return; }
+    for (u32 left = 1u << 20; left;) {
+        const struct { const void* p; size_t n; } t[] = {
+            { s_npe, NP_MESH_N * sizeof(np_mesh) }, { s_npm, NPM_CHUNK * sizeof(np_mat) }, { s_npek, NP_MESH_N * sizeof(u64) },
+            { s_npmk, s_npm_n * sizeof(u64) }, { s_npmi, s_npm_n * sizeof(u32) }, { s_npb, (NPB_NODES / 8u) * sizeof(npb_node) } };   /* (its nodes go in order) */
+        if (part >= sizeof t / sizeof t[0]) {
+            st = 2;
+            fprintf(stderr, "[ahead] the native executor's tables are ready: %.1f MB touched (PS3_PC_NP_AHEAD)\n", (double)bytes / 1048576.0);
+            return;
+        }
+        if (!t[part].p || at >= t[part].n) { part++; at = 0; continue; }
+        volatile u8* const q = (volatile u8*)t[part].p + at;
+        *q = *q;
+        at += 4096u; bytes += 4096u; left -= 4096u;
+    }
 }
 static inline u64 np_mix(u64 h, u64 v) { return eng_vc_mix(h, v); }
 static u64 np_regs_hash(u64 h, u32 m0, u32 m1)
@@ -253,18 +408,28 @@ static u32 np_fp_ident(void)
     const u64 h = s_np_fpl->structural ^ ((u64)s_np_fpl->size * 0x9E3779B97F4A7C15ull);
     return (u32)(h ^ (h >> 32)) | 0x80000000u;
 }
+/* PS3_PC_NP_ZMOVE (default 1; 0 = before): how far a pass moves the heights (0x0A28, the viewport's z offset) is not part of its name, it is
+ * read when a list begins. The still shadow maps' tiles are drawn with another one in every picture in which the camera moves: such a
+ * pass was never seen before, so each of its materials went the engine's way and was captured anew in every picture, and each of those
+ * draws ended a batch. 2 = such a list begins on an engine draw as before, and what that finds is compared with what was kept. */
+static int s_np_zmove = -1;
+static struct { u64 key; u32 at; np_pass p; np_mat m; } s_npz;       /* what is compared: kept pass, kept material */
+static u64 s_npz_n[4];                    /* lists begun on a pass with another offset; compared: passes, materials, different */
 static u64 np_pass_key(void)
 {
+    if (__builtin_expect(s_np_zmove < 0, 0)) { const char* e = getenv("PS3_PC_NP_ZMOVE"); s_np_zmove = e && *e ? atoi(e) : 1; }
     u64 h = 0x1F83D9ABFB41BD6Bull;
     h = np_regs_hash(h, 0x0180, 0x01BC); h = np_regs_hash(h, 0x0200, 0x022C); h = np_regs_hash(h, 0x0280, 0x028C);
-    h = np_regs_hash(h, 0x0300, 0x032C);                 /* alpha, blend, colour mask (0x0330.. is the job's stencil) */
+    h = np_regs_hash(h, 0x0300, 0x0320);                 /* alpha, blend, colour mask (0x0328.. is the job's stencil: the material key's) */
     h = np_regs_hash(h, 0x0340, 0x034C); h = np_regs_hash(h, 0x0360, 0x0374);
-    h = np_regs_hash(h, 0x0A00, 0x0A3C); h = np_regs_hash(h, 0x0A6C, 0x0A74);
+    if (s_np_zmove) { h = np_regs_hash(h, 0x0A00, 0x0A20); h = np_mix(h, rsx_dsp_reg(&g.rsx, 0x0A2C)); h = np_regs_hash(h, 0x0A30, 0x0A38); }
+    else h = np_regs_hash(h, 0x0A00, 0x0A3C);
+    h = np_regs_hash(h, 0x0A6C, 0x0A74);
     h = np_mix(h, ((u64)np_fp_ident() << 32) | rsx_dsp_reg(&g.rsx, 0x1EA0));
     h = np_mix(h, ((u64)rsx_dsp_reg(&g.rsx, 0x1D60) << 32) | rsx_dsp_reg(&g.rsx, 0x1FEC));
     h = np_mix(h, ((u64)rsx_dsp_reg(&g.rsx, 0x1478) << 32) | rsx_dsp_reg(&g.rsx, 0x1D78));
-    h = np_mix(h, ((u64)rsx_dsp_reg(&g.rsx, 0x1830) << 32) | rsx_dsp_reg(&g.rsx, 0x1834));
-    h = np_mix(h, (u64)rsx_dsp_reg(&g.rsx, 0x183C));   /* (not vp_gen: it moves every frame; a material checks its programs by content) */
+    h = np_mix(h, ((u64)rsx_dsp_reg(&g.rsx, 0x183C) << 32) | rsx_dsp_reg(&g.rsx, 0x1834));   /* (0x1830: the material key's) */
+     /* (not vp_gen: it moves every frame; a material checks its programs by content) */
     return h ? h : 1u;
 }
 static u64 np_tex_hash(void)
@@ -282,7 +447,7 @@ static u64 np_tex_hash(void)
 static u64 np_rs_hash(void)
 {
     u64 h = 0x3C6EF372FE94F82Bull;
-    h = np_regs_hash(h, 0x0330, 0x0348); h = np_regs_hash(h, 0x0350, 0x0360);   /* (M3) 0x0330..0x034C, 0x0350..0x0364 */ h = np_regs_hash(h, 0x0A68, 0x0A78);
+    h = np_regs_hash(h, 0x0328, 0x0328); h = np_mix(h, rsx_dsp_reg(&g.rsx, 0x1830)); h = np_regs_hash(h, 0x0330, 0x0348); h = np_regs_hash(h, 0x0350, 0x0360);   /* (M3) 0x0330..0x034C, 0x0350..0x0364 */ h = np_regs_hash(h, 0x0A68, 0x0A78);
     return h;
 }
 extern int g_npk_on; extern u64 g_npk_h; u64 rsx_pcr_npk_full(const u32* R);
@@ -337,16 +502,51 @@ static u64 np_tex_sig(const u32* t, const rsx_be_sampler_desc* s, u32 mask)
     }
     return h;
 }
+/* (render spoons 4) twice the buckets: each old bucket's (at most 4) entries go to the two new buckets it splits into */
+static int np_mat_grow(void)
+{
+    const u32 n2 = s_npm_n * 2u;
+    u32* i2 = (u32*)calloc(n2, sizeof(u32));
+    u64* k2 = (u64*)calloc(n2, sizeof(u64));
+    if (!i2 || !k2) { free(i2); free(k2); s_npm_cap = s_npm_n; return 0; }
+    const u64 t0 = ps3_ft_now();
+    for (u32 i = 0; i < s_npm_n; i++) {
+        const u64 key = s_npmk[i];
+        if (!key) continue;
+        const u32 b = (u32)(key ^ (key >> 31)) & (n2 - NP_WAYS);
+        u32 w = 0; while (w < NP_WAYS && k2[b + w]) w++;
+        if (w == NP_WAYS) continue;   /* cannot happen (see above); its pool entry is simply not reused */
+        k2[b + w] = key; i2[b + w] = s_npmi[i];
+    }
+    free(s_npmi); free(s_npmk);
+    s_npmi = i2; s_npmk = k2; s_npm_n = n2; s_nsp.mat_grow++;
+    { static int n = 0; if (PS3_LOG_FIRST(n, 8))
+        fprintf(stderr, "[spoonfix] native materials: %u -> %u (frame %u, %.2f ms)\n", n2 / 2u, n2, g.frames, (double)(ps3_ft_now() - t0) / 1e6); }
+    return 1;
+}
 static inline np_mat* np_mat_slot(u64 key, int make)
 {
-    const u32 b = (u32)(key ^ (key >> 31)) & (NP_MAT_N - NP_WAYS);
-    const u64* k = &s_npmk[b];
-    for (u32 w = 0; w < NP_WAYS; w++) if (k[w] == key) return &s_npm[b + w];
-    if (!make) return NULL;
-    u32 v = 0;
-    for (u32 w = 0; w < NP_WAYS; w++) { if (!k[w]) { v = w; break; } if (s_npm[b + w].frame < s_npm[b + v].frame) v = w; }
-    s_npmk[b + v] = key;
-    return &s_npm[b + v];
+    for (;;) {
+        const u32 b = (u32)(key ^ (key >> 31)) & (s_npm_n - NP_WAYS);
+        const u64* k = &s_npmk[b];
+        for (u32 w = 0; w < NP_WAYS; w++) if (k[w] == key) return npm_at(s_npmi[b + w]);
+        if (!make) return NULL;
+        u32 v = 0;
+        for (u32 w = 0; w < NP_WAYS; w++) { if (!k[w]) { v = w; break; } if (npm_at(s_npmi[b + w])->frame < npm_at(s_npmi[b + v])->frame) v = w; }
+        if (k[v]) {
+            const int hot = npm_at(s_npmi[b + v])->frame + 30u >= g.frames;
+            /* grow only past half full: a hot victim in an emptier table is a bucket conflict, and a rehash of
+             * 65k materials is a ~20 ms stop of its own */
+            if (hot && s_np_grow > 0 && s_npm_used >= s_npm_n / 2u && s_npm_n < s_npm_cap && np_mat_grow()) continue;
+            s_nsp.mat_ev++; if (hot) s_nsp.mat_hot++;
+        } else {
+            const u32 ni = npm_new();
+            if (ni == ~0u) { free(s_npm_spare.fpb); memset(&s_npm_spare, 0, sizeof s_npm_spare); return &s_npm_spare; }
+            s_npmi[b + v] = ni; s_npm_used++;
+        }
+        s_npmk[b + v] = key;
+        return npm_at(s_npmi[b + v]);
+    }
 }
 static inline np_mesh* np_mesh_slot(u64 key, int make)
 {
@@ -374,7 +574,7 @@ typedef struct { u32 mesh, next; u64 key; } npo_node;
 static u32* s_npo_head;                    /* page -> node index + 1 (valid when s_npo_hgen[page] == s_own_gen) */
 static u32* s_npo_hgen;
 static npo_node* s_npo; static u32 s_npo_n;
-static u64 s_npo_st[6];                    /* meshes owned, pages dirtied, meshes dropped, overflows / resets, owned draws, proven draws */
+static u64 s_npo_st[7];                    /* meshes owned, pages dirtied, meshes dropped, overflows / resets, owned draws, proven draws */
 static int npo_init(void)
 {
     if (s_np_own >= 0) return s_np_own;
@@ -401,16 +601,18 @@ static void npo_drain(void)
     if (head == s_own_tail) return;
     if (head - s_own_tail > RSX_WT_DIRTY_N) { npo_reset(); s_own_tail = head; return; }
     for (; s_own_tail != head; s_own_tail++) {
-        volatile u32* slot = &g_rsx_wt_dirty[s_own_tail & (RSX_WT_DIRTY_N - 1u)];
-        u32 v = 0;
-        for (int spin = 0; spin < 4096 && !(v = __atomic_load_n(slot, __ATOMIC_ACQUIRE)); spin++) __builtin_ia32_pause();
+        const u32 v = rsx_wt_dirty_take(s_own_tail);
         if (!v) { npo_reset(); s_own_tail = head; return; }   /* a writer stalled mid-push: be safe */
-        __atomic_store_n(slot, 0u, __ATOMIC_RELAXED);
         const u32 P = v - 1u;
         if (P >= NPO_PAGES) continue;
         s_npo_st[1]++;
         if (s_npo_hgen[P] != s_own_gen) { __atomic_store_n(&g_rsx_wt_owned[P], 0, __ATOMIC_RELAXED); continue; }
         for (u32 n = s_npo_head[P]; n; n = s_npo[n - 1u].next) {
+            if (s_npo[n - 1u].mesh & 0x80000000u) {   /* (pc_draws_mats.inc) a texture */
+                eng_texture* e = &g.textures[s_npo[n - 1u].mesh & 0x7FFFFFFFu];
+                if (e->ver == (u32)s_npo[n - 1u].key && e->own == s_own_gen) { e->own = 0; s_npo_st[6]++; }
+                continue;
+            }
             np_mesh* me = &s_npe[s_npo[n - 1u].mesh];
             if (me->key == s_npo[n - 1u].key && me->own == s_own_gen) { me->own = 0; s_npo_st[2]++; }
         }
@@ -458,13 +660,13 @@ static int np_mesh_bufs_old(const np_mesh* me)
     if (__builtin_expect(s_np_ownbuf == 2, 0)) {   /* the check: the entries where a prune moved them */
         if (e->key != me->ic_key) {
             e = NULL;
-            for (u32 p = (u32)(me->ic_key ^ (me->ic_key >> 32)) & (ENG_IC_SIZE - 1u), k = 0; k < 32u; k++, p = (p + 1) & (ENG_IC_SIZE - 1u))
+            for (u32 p = (u32)(me->ic_key ^ (me->ic_key >> 32)) & (s_ic_mask), k = 0; k < 32u; k++, p = (p + 1) & (s_ic_mask))
                 if (s_ic[p].key == me->ic_key) { e = &s_ic[p]; break; }
             if (!e) return 0;
         }
         if (v->key != me->vc_key) {
             v = NULL;
-            for (u32 p = (u32)(me->vc_key ^ (me->vc_key >> 32)) & (ENG_VC_SIZE - 1u), k = 0; k < 32u; k++, p = (p + 1) & (ENG_VC_SIZE - 1u))
+            for (u32 p = (u32)(me->vc_key ^ (me->vc_key >> 32)) & (s_vc_mask), k = 0; k < 32u; k++, p = (p + 1) & (s_vc_mask))
                 if (s_vc[p].key == me->vc_key) { v = &s_vc[p]; break; }
             if (!v) return 0;
         }
@@ -703,11 +905,12 @@ static int s_np_retry;
 /* rsx_pcr_lists.c: a list starts / ends (a pass's context is the list's own) */
 void rsx_pcr_native_list_begin(void)
 {
+    g_pcd_higen++;                        /* (pc_draws) the constants may be others than the last list's */
     if (__builtin_expect(s_nml != 0, 0) && nml_init()) {
         if (s_nml_frame != g.frames) { s_nml_frame = g.frames; s_nml_list = 0; } else s_nml_list++;
         s_nml_draw = 0;
     }
-    s_np.valid = 0; s_np.tex_hash = 0; s_np.xf_ok = 0; s_np.full = 0;
+    s_np.valid = 0; s_np.tex_hash = 0; s_np.xf_ok = 0; s_np.full = 0; s_np.last_m = NULL;
     if (!np_on() || !s_npm) return;
     if (__builtin_expect(s_np_own < 0, 0)) npo_init();
     if (s_np_own > 0) npo_drain();
@@ -715,14 +918,26 @@ void rsx_pcr_native_list_begin(void)
     if (np_pass_lookup(1)) return;
     s_np_retry = 1;   /* (M3) again at the list's first draw, its own register writes done */
 }
+/* (native/gfx) an inline native block ran a method the dispatcher acts on (an upload, a draw of its own, a clear): the
+ * backend may hold that draw's state now, so nothing of what this executor last bound is trusted; the block's next draw
+ * is the engine's (rsx_pcr_lists.c s_inl_force) and its capture makes s_np good again */
+void rsx_pcr_native_engine_drew(void) { s_np.valid = 0; s_np.last_m = NULL; s_np_retry = 0; }
+/* (native/gfx) a register of the pass key changed inside an inline block: the next draw looks its pass up again from
+ * the registers as they are (np_pass_lookup at the draw, as a list does after its own writes: PS3_PC_NP_LATE) */
+void rsx_pcr_native_pass_moved(void) { s_np.valid = 0; s_np.last_m = NULL; s_np_retry = 1; }
 /* (M3, 2026-11-29) the pass for the registers as they are now; 1 = found (s_np valid). A list writes registers of its
  * pass before its first draw, and the pass is stored at that draw's capture: looked up only at the list's start, the
  * key never matched (~110-150 lists a frame started on an engine draw every frame). PS3_PC_NP_LATE=0: start only. */
 static int s_np_late = -1; static u64 s_np_late_n[2];   /* lookups at the first draw: tried, found */
+static void np_z_keep(const np_pass* c, u64 key) { s_npz.key = key; s_npz.at = g.frames; s_npz.p = *c; }
 static int np_pass_lookup(int at_start)
 {
     const u64 key = np_pass_key();
-    np_pass* c = &s_npps[(u32)(key ^ (key >> 32)) & (NP_PASS_N - 1u)];
+    np_pass* c = np_pass_slot(key, 0);
+    if (!c) {   /* (render spoons 3) not in the table */
+        if (at_start) { s_nppn[1]++; s_nppn[3]++; }
+        return 0;
+    }
     /* any frame: what a pass binds comes from its registers (the key) and the target / depth tables (their generations) */
     if (__builtin_expect(s_np_tsig_on < 0, 0)) {
         const char* e = getenv("PS3_PC_NP_TSIG"); s_np_tsig_on = !(e && *e == '0');
@@ -736,23 +951,70 @@ static int np_pass_lookup(int at_start)
         if (at_start) { s_nppn[1]++; s_nppn[c->key == key ? 5 : c->key ? 4 : 3]++; }
         return 0;
     }
+    const u32 zm = rsx_dsp_reg(&g.rsx, 0x0A28);
+    if (zm != c->zmove) {
+        s_npz_n[0]++;
+        if (s_np_zmove == 2) { np_z_keep(c, key); if (at_start) { s_nppn[1]++; s_nppn[3]++; } return 0; }
+    }
     s_np.pass_key = key;
     memcpy(s_np.targets, c->targets, sizeof s_np.targets); s_np.n_targets = c->n_targets; s_np.zslot = c->zslot;
     s_np.tkq = c->tkq; s_np.nbumps = c->nbumps; memcpy(s_np.bumps, c->bumps, sizeof s_np.bumps);
     s_np.sf = c->sf; s_np.vpt = c->vpt; s_np.hud_v = c->hud_v; s_np.hud_w = c->hud_w;
+    memcpy(&s_np.vpt.translate[2], &zm, 4);
+    s_np.xf_ok = 0;                                            /* (a list may change its viewport on the way) */
     s_np.pipeline = ~0u; s_np.tex_sig = 0;                    /* the backend holds another draw's: all sent */
     for (int i = 0; i < 6; i++) s_np.dyn[i] = ~0u;
     s_np.dyn_poly = -12345; s_np.dyn_clamp = -12345;
-    s_np.full = 1; s_np.valid = 1;
+    s_np.full = 1; s_np.valid = 1; s_np_pser++;
     if (at_start) s_nppn[0]++;
     return 1;
 }
 
+static void np_mat_rows(np_mat* m);   /* (pc_draws) pc_draws_exec.inc */
+static void np_mat_own(np_mat* m);    /* (pc_draws) pc_draws_mats.inc */
+/* PS3_PC_NP_ZMOVE=2: an engine draw's pass and material against the ones that were kept with another z offset */
+static const np_mat* np_z_mat(u64 key)
+{
+    if (s_np_zmove != 2 || s_npz.key != s_np.pass_key || s_npz.at != g.frames) return NULL;
+    const np_mat* m = np_mat_slot(key, 0);
+    if (!m || m->key != key) return NULL;
+    s_npz.m = *m;
+    return &s_npz.m;
+}
+static void np_z_check(const np_mat* was, const np_mat* m)
+{
+    if (s_np_zmove != 2 || s_npz.key != s_np.pass_key || s_npz.at != g.frames) return;
+    const np_pass* c = &s_npz.p;
+    const char* other = NULL;
+    if (!was) {
+        rsx_dsp_viewport v = c->vpt;
+        v.translate[2] = s_np.vpt.translate[2];
+        s_npz_n[1]++;
+        if (c->surf_gen == s_surf_gen && c->zgen == s_dl_zgen && (c->n_targets != s_np.n_targets || memcmp(c->targets, s_np.targets, c->n_targets * sizeof(u32)) || c->zslot != s_np.zslot)) other = "targets";
+        else if (c->tkq != s_np.tkq || c->nbumps != s_np.nbumps || c->hud_v != s_np.hud_v || c->hud_w != s_np.hud_w) other = "scale or HUD";
+        else if (memcmp(&c->sf, &s_np.sf, sizeof c->sf) || memcmp(&v, &s_np.vpt, sizeof v)) other = "surface or viewport";
+    } else {
+        s_npz_n[2]++;
+        if (was->vp_hash != m->vp_hash || was->fp_struct != m->fp_struct || was->vpc_full != m->vpc_full || was->vpc_lo != m->vpc_lo || was->vpc_n != m->vpc_n) other = "programs";
+        else if (was->layout.mask != m->layout.mask || was->layout.stride != m->layout.stride) other = "vertex layout";
+        else if (memcmp(&was->rs, &m->rs, sizeof m->rs)) other = "render state";
+        else if (was->tex_mask != m->tex_mask) other = "texture units";
+    }
+    if (other && s_npz_n[3]++ < 16u) fprintf(stderr, "[pcr-native] CHECK (PS3_PC_NP_ZMOVE): frame %u: a kept %s has other %s\n", g.frames, was ? "material" : "pass", other);
+}
 /* After an engine draw of a list: its finished state as objects, and what the backend now holds. */
 void rsx_pcr_native_capture(u32 ix_off, u32 ix_fmt, u32 nidx)
 {
+    RT_SCOPE(RT_CAPTURE);
+    s_np.last_m = NULL;                   /* (drawpath) an engine draw bound its own state */
+    /* a draw that was left out (post_pre, out_pre) leaves no object: s_dl is still the draw's before it, and its textures,
+     * pipeline and state would be kept under this one's registers */
+    if (s_draw_went != s_draw_serial) { s_np.valid = 0; return; }
     if (s_npp.armed) np_verify_check();   /* the check mode: this engine draw against the plan */
     if (!np_on() || !np_init()) { s_np.valid = 0; return; }
+    /* (pc_draws) drawn into the soft layer (rsx_post.inc): its targets are not the ones the registers name. Kept under
+     * their key, the effects buffer's draws went into the layer in a frame that has none, and were never seen */
+    if (__builtin_expect(s_prt.on, 0)) { s_np.valid = 0; s_npn[10]++; return; }
     /* (M3, 2026-11-29) PS3_PC_NP_NOZ (default 1): a pass without a depth buffer is kept too (the draw path already
      * binds no zeta for it); ~120-170 lists a frame (effects, post passes) started on an engine draw every frame */
     static int noz = -1; if (noz < 0) { const char* e = getenv("PS3_PC_NP_NOZ"); noz = !(e && e[0] == '0'); }
@@ -763,21 +1025,23 @@ void rsx_pcr_native_capture(u32 ix_off, u32 ix_fmt, u32 nidx)
     memcpy(s_np.targets, s_dl.targets, sizeof s_np.targets);
     s_np.n_targets = s_dl.n_targets; s_np.zslot = s_dl.zslot; s_np.tkq = s_dl.tkq;
     s_np.nbumps = s_dl.nbumps; memcpy(s_np.bumps, s_dl.bumps, sizeof s_np.bumps);
-    s_np.sf = s_dl.sf; s_np.vpt = s_dl.vpt;
+    s_np.sf = s_dl.sf; s_np.vpt = s_dl.vpt; s_np.xf_ok = 0;
     s_np.pipeline = s_dl.pipeline; s_np.tex_sig = np_tex_sig(s_dl.textures, s_dl.samplers, s_dl.tex_mask);
     memcpy(s_np.dyn, s_dl.dyn, sizeof s_np.dyn); s_np.dyn_poly = s_dl.dyn_poly; s_np.dyn_clamp = s_dl.dyn_clamp;
-    s_np.valid = 1; s_np.full = 0;
+    s_np.valid = 1; s_np.full = 0; s_np_pser++;
     s_np.hud_v = s_pcr_hud_v; s_np.hud_w = s_pcr_hud_w;
-    { np_pass* c = &s_npps[(u32)(s_np.pass_key ^ (s_np.pass_key >> 32)) & (NP_PASS_N - 1u)];   /* kept for later lists */
+    { np_pass* c = np_pass_slot(s_np.pass_key, 1);   /* kept for later lists */
       if (c->key != s_np.pass_key || c->frame != g.frames) s_nppn[2]++;
       c->key = s_np.pass_key; c->frame = g.frames; c->surf_gen = s_surf_gen; c->zgen = s_dl_zgen;
       memcpy(c->targets, s_np.targets, sizeof c->targets); c->n_targets = s_np.n_targets; c->zslot = s_np.zslot;
       c->tkq = s_np.tkq; c->nbumps = s_np.nbumps; memcpy(c->bumps, s_np.bumps, sizeof c->bumps);
-      c->sf = s_np.sf; c->vpt = s_np.vpt; c->hud_v = s_np.hud_v; c->hud_w = s_np.hud_w;
+      c->sf = s_np.sf; c->vpt = s_np.vpt; c->hud_v = s_np.hud_v; c->hud_w = s_np.hud_w; c->zmove = rsx_dsp_reg(&g.rsx, 0x0A28);
       c->tsig = s_dl.surf_ok ? np_pass_tsig(c->targets, c->n_targets, c->zslot, c->bumps, c->nbumps) : 0; }
+    if (__builtin_expect(s_np_zmove == 2, 0)) np_z_check(NULL, NULL);
     /* the material */
     if ((s_dl.tex_ok || s_dl.zsnap_ok) && s_dl.pipeline && !s_dl.vtex_mask && s_dl.fp_constants && !s_dl.vpc_full) {
         const u64 key = np_mat_key();
+        const np_mat* const was = np_z_mat(key);
         np_mat* m = np_mat_slot(key, 1);
         m->key = key;
         m->frame = g.frames; m->ev = s_dl_ev; m->surf_gen = s_surf_gen; m->zgen = s_dl_zgen; m->tex_tgen = s_tex_tgen;
@@ -797,6 +1061,9 @@ void rsx_pcr_native_capture(u32 ix_off, u32 ix_fmt, u32 nidx)
         m->rs = s_dl.rs;
         m->zsn = s_dl.tex_ok ? (eng_zsnap_notes){ 0 } : s_dl.zsn;   /* (M3) */
         m->skin = 0;
+        np_mat_own(m);    /* (pc_draws) the engine has just bound its units */
+        np_mat_rows(m);   /* (pc_draws) */
+        if (__builtin_expect(was != NULL, 0)) np_z_check(was, m);
         s_npn[8]++;
     } else {   /* (2026-11-29 M3 diag) why: [0] textures not ok, [1] no pipeline, [2] vertex textures, [3] no fp block, [4] vp constants full */
         s_npn[10]++;
@@ -856,10 +1123,9 @@ void rsx_pcr_native_capture(u32 ix_off, u32 ix_fmt, u32 nidx)
     } else s_npn[11]++;
 }
 
-/* The scissor as the tail makes it (fd_scissor, on the list's pass). */
-static void np_scissor(u32 h, u32 v, u32 out[4])
+/* The scissor as the tail makes it (fd_scissor), for a target at its scale. */
+static void np_scissor_of(u32 h, u32 v, u32 target, u32 tkq, u32 out[4])
 {
-    const u32 target = s_np.targets[0], tkq = s_np.tkq;
     u32 sx = 0, sy = 0, sw = g.surfaces[target].w, sh = g.surfaces[target].h;
     const u32 gx = h & 0xFFFFu, gw = h >> 16, gy = v & 0xFFFFu, gh = v >> 16;
     if (gw > 0 && gh > 0) {
@@ -876,12 +1142,28 @@ static void np_scissor(u32 h, u32 v, u32 out[4])
     }
     out[0] = sx; out[1] = sy; out[2] = sw; out[3] = sh;
 }
+static void np_scissor(u32 h, u32 v, u32 out[4]) { np_scissor_of(h, v, s_np.targets[0], s_np.tkq, out); }
 
 /* A material from another frame (or after an event / table change): good again when the live switches are the
  * same, its programs are still the memo entries it names with the same content, and binding its texture units
  * again (the registers are this draw's: the job's ops are applied) gives the same handles, samplers and mask with
  * nothing state-dependent. Then its stamp moves to now. */
-static u64 s_nprc[10];   /* recheck failures: knobs, vp, vp bytes, fp, fp bytes, vertex textures, textures, target tables; [8] new handles taken */
+static u64 s_nprc[10];
+static int np_fp_take(np_mat* m)   /* (M3) the list's program (looked up again only if 0x08E4 / 0x1EA0 moved) is the material's */
+{
+    if (!s_np_fps || !m->fp) return 1;
+    if (rsx_dsp_reg(&g.rsx, 0x08E4) != s_np_fpl_reg || rsx_dsp_reg(&g.rsx, 0x1EA0) != s_np_fpl_loc) { np_fp_track(); s_np_fpl_moves++; }
+    const eng_fp_memo* fl = s_np_fpl;
+    if (!fl || fl->fill != s_np_fpl_fill) return 0;   /* its entry was refilled since: the engine's way */
+    if (fl != m->fp || fl->fill != m->fp_fill) {
+        if (m->pipe_fixed || fl->structural != m->fp_struct || fl->size != m->fp_size) return 0;
+        m->fp = fl; m->fp_constants = &fl->constants; m->fp_loc = fl->loc; m->fp_off = fl->off; m->fp_fill = fl->fill;
+        s_nprc[9]++;
+    }
+    return 1;
+}
+#include "pc_draws_mats.inc"   /* (pc_draws) PS3_PC_DRAWS_MATS: np_mat_owned / np_mat_own */
+                     /* s_nprc: recheck failures: knobs, vp, vp bytes, fp, fp bytes, vertex textures, textures, target tables; [8] new handles taken */
 static int np_mat_recheck(np_mat* m)
 {
     { int kn[DL_KNOBS]; dl_knobs(kn); if (memcmp(kn, m->kn, sizeof kn)) { s_nprc[0]++; return 0; } }
@@ -901,6 +1183,7 @@ static int np_mat_recheck(np_mat* m)
     eng_guest_programs_carry(m->vp, m->fp);
     u32 tex[RSX_BE_MAX_TEXTURES]; rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
     memset(tex, 0, sizeof tex); memset(samp, 0, sizeof samp);
+    m->town = 0;
     const u32 mask = sink_bind_textures(s_np.targets, s_np.n_targets, s_np.zslot, tex, samp);
     if ((s_tex_volatile && (s_tex_vol_other || !s_zsn.n)) || s_dbz.unit || s_fbf.cand || mask != m->tex_mask) { s_nprc[6]++; return 0; }
     m->zsn = s_tex_volatile ? s_zsn : (eng_zsnap_notes){ 0 };   /* (M3) */
@@ -915,6 +1198,7 @@ static int np_mat_recheck(np_mat* m)
     }
     m->frame = g.frames; m->ev = s_dl_ev; m->surf_gen = s_surf_gen; m->zgen = s_dl_zgen; m->tex_tgen = s_tex_tgen;
     m->icon_gen = s_icon_gen; m->vp_gen = g.rsx.vp_gen;
+    np_mat_own(m);
     return 1;
 }
 
@@ -928,8 +1212,13 @@ static int np_mat_recheck(np_mat* m)
 #define NPS_N 8192u
 /* a mesh + raw layout: its remapped indexes (a GPU buffer) and the vertex data of the arrays the twin does not replace
  * (UVs, colours: 0.8-11 KB a piece in flight; constants only for most), converted once at the capture */
-typedef struct { u64 key; const u8* idx; u32 mkey, nidx, numv, e0, n, icount, ibuf, frame; u8* raw; u32 raw_bytes; u64 raw_hash;
-                 u8 proven, moves; } nps_mesh;
+typedef struct { u64 key, uid; u32 mkey, nidx, numv, e0, n, icount, ibuf, frame; u8* raw; u32 raw_bytes; u64 raw_hash;
+                 u8 proven, moves;
+                 u16 cslots;               /* (skin-store) raw slots that are a register's value, not an array: taken at each draw */
+                 u32 vb; u8 vb_own;        /* (pc_draws) its vertices as the pipeline reads them (float4 per slot), made once; */
+                 u32 pcd_ser, pcd_rank;    /* its number in the batch */
+                 u64 cvh, rcv;             /* the register-valued slots' values: as vb has them, as raw has them */
+                 rsx_be_raw_attr* at; } nps_mesh;   /* (skin-store) this mesh's raw slots (their offsets go by its vertex count) */
 /* (small spoons 3) a mesh's kept data is drawn only once PROVEN (two captures, the same data); a change seen at any
  * capture marks it as moving (an animated array: UV scroll, vertex colour) and it stays the engine's way for good; and
  * every mesh goes the engine's way one frame in NPS_RECHECK (staggered by its key), so its capture checks the data
@@ -950,8 +1239,45 @@ static inline u64 nps_lhash(const rsx_be_raw_attr* a, u32 n)
 {
     return nps_hash(a, (u32)(n * sizeof(rsx_be_raw_attr))) ^ ((u64)n << 56);
 }
+/* (skin-store, 2026-12-14) Three things sent 30-50% of the known pieces the engine's way every frame ("no mesh"):
+ *  - the raw slots were kept with the MATERIAL, but a slot's offset in the data goes by the mesh's vertex count: two
+ *    pieces of one material overwrote each other's slots at every capture, so each then looked for the other's mesh.
+ *    The slots are the mesh's now, and the layout in its key leaves the offsets out;
+ *  - the value of an attribute without an array (a register: a tint, a fade) was part of the kept data, so a value that
+ *    differs between two objects of one mesh, or moves, marked the mesh as "moving" for good. Those slots are filled
+ *    from the registers at each draw, as the fetch plan does (rsx_vertex_compact.c), and left out of the data's hash;
+ *  - the hash ran over the padding between the arrays (the leftovers of the draw before): the same data looked changed. */
+static inline u64 nps_lhash_noff(const rsx_be_raw_attr* a, u32 n)
+{
+    u64 h = 0xCBF29CE484222325ull ^ n;
+    for (u32 i = 0; i < n; i++) { h = (h ^ ((u64)a[i].slot << 48 | (u64)a[i].type << 40 | (u64)a[i].size << 32 | a[i].stride)) * 0x100000001B3ull; h ^= h >> 29; }
+    return h ^ ((u64)n << 56);
+}
+static void nps_const(u32 attr, float v[4])
+{
+    rsx_dsp_vertex_default(&g.rsx, attr, v);
+    if (attr == 3u && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f && v[3] == 1.0f) v[0] = v[1] = v[2] = 1.0f;
+}
+static u32 nps_cslots(const rsx_vertex_layout_plan* lo, const rsx_be_raw_attr* a, u32 n, u32 own)
+{
+    u32 c = 0;
+    for (u32 i = 0; i < n && i < 16u; i++) if (!a[i].stride && !(own >> lo->attrs[i] & 1u)) c |= 1u << i;
+    return c;
+}
+static u64 nps_dhash(const u8* raw, u32 bytes, const rsx_be_raw_attr* a, u32 n, u32 cslots, u32 nv)   /* the arrays only, and only
+                                                    * their nv elements: the 16-byte padding after each holds the previous draw's leftovers */
+{
+    u64 h = 0x9E3779B97F4A7C15ull ^ bytes;
+    for (u32 i = 0; i < n; i++) {
+        if (cslots >> i & 1u) continue;
+        const u64 len = a[i].stride ? (u64)a[i].stride * nv : 16u;
+        if (a[i].offset + len <= bytes) h = (h ^ nps_hash(raw + a[i].offset, (u32)len)) * 0x100000001B3ull;
+    }
+    return h ? h : 1u;
+}
 static nps_mesh* s_nps;
 static int s_nps_on = -1;
+static u32 s_nps_n = NPS_N, s_nps_cap = NPS_N, s_nps_used;   /* (render spoons 4) PS3_PC_NP_GROW: from RAM, doubles */
 static u64 s_npcx[6];   /* capture skipped: no engine skin draw this frame, pass not valid, raw shape, material conditions, mesh run */
 static u64 s_npsn[8];   /* drawn, no material, no mesh, captured materials, captured meshes, backend refused, mesh gone */
 int rsx_vk_raw_ib_failed(void);
@@ -960,44 +1286,128 @@ static int nps_on(void)
     if (__builtin_expect(s_nps_on < 0, 0)) {
         const char* e = getenv("PS3_PC_NP_SKIN");
         s_nps_on = !(e && e[0] == '0') && g.be && g.be->draw_raw_ib && g.be->set_skin && g.be->vbuf_create && g.be->vbuf_release;
-        if (s_nps_on) { s_nps = (nps_mesh*)calloc(NPS_N, sizeof *s_nps); if (!s_nps) s_nps_on = 0; }
+        if (s_nps_on) {
+            { const char* g2 = getenv("PS3_PC_NP_GROW"); if (!(g2 && *g2 == '0')) {   /* (render spoons 4) 16 GB -> 16,384; cap 1/256 of RAM */
+                const u64 ram = eng_ram_bytes();
+                s_nps_n = eng_pow2_floor(ram / 1024u / 1024u, NPS_N, 1u << 17);
+                s_nps_cap = eng_pow2_floor(ram / 256u / sizeof(nps_mesh), s_nps_n, 1u << 20); } }
+            s_nps = (nps_mesh*)calloc(s_nps_n, sizeof *s_nps); if (!s_nps) s_nps_on = 0;
+            fprintf(stderr, "[spoonfix] native skinned meshes: %u to start, grow to %u\n", s_nps_n, s_nps_cap);
+        }
         fprintf(stderr, "[pcr-native] GPU-skinned owned meshes in the executor (PS3_PC_NP_SKIN): %s\n", s_nps_on ? "on" : "off");
     }
     return s_nps_on;
 }
 static int eng_nps_rec_on(void) { return nps_on(); }
 static inline u64 nps_salt(void) { return 0xA24BAED4963EE407ull * ((u64)g_pcr_skin_key + 1u); }
+/* (skin-store, 2026-12-14) By the mesh's uid, not its address (the mesh can be freed and the address taken by another),
+ * and by where the arrays the twin does not replace are (UVs, colours): one owned mesh now serves every object made of
+ * that segment (before, each place in the frame's list had its own), and objects may bring their own arrays. */
+extern u64 g_pcr_mesh_uid;
+static int s_skin_store = -1;
+static int eng_skin_store_on(void)
+{
+    if (__builtin_expect(s_skin_store < 0, 0)) { const char* e = getenv("PS3_PC_GPUSKIN_STORE"); s_skin_store = !(e && *e == '0'); }
+    return s_skin_store;
+}
+static inline u32 nps_own(void)   /* the attributes the twin replaces (rsx_draw_engine.c's fetch: the same mask) */
+{
+    const u32 sk = g_pcr_skin_key, a = sk >> 4 & 15u, b = sk >> 8 & 15u;
+    return 1u << (sk & 15u) | (a < 15u ? 1u << a : 0u) | (b < 15u ? 1u << b : 0u);
+}
 static inline u64 nps_key(u32 nidx)
 {
-    u64 k = (u64)(uintptr_t)g_pcr_mesh_idx ^ ((u64)g_pcr_skin->key << 32) ^ ((u64)nidx * 0x9E3779B97F4A7C15ull) ^ g_pcr_skin->numv;
+    u64 k = g_pcr_mesh_uid ^ ((u64)g_pcr_skin->key << 32) ^ ((u64)nidx * 0x9E3779B97F4A7C15ull) ^ g_pcr_skin->numv;
+    if (eng_skin_store_on()) {
+        const u32 own = nps_own();
+        for (u32 i = 0; i < 16u; i++) {
+            const u32 fmt = rsx_dsp_reg(&g.rsx, 0x1740u + 4u * i);
+            if ((own >> i & 1u) || !(fmt >> 4 & 15u)) continue;
+            k = (k ^ ((u64)i << 32 | rsx_dsp_reg(&g.rsx, 0x1680u + 4u * i))) * 0x100000001B3ull; k ^= k >> 29;
+            k = (k ^ fmt) * 0x100000001B3ull;
+        }
+    }
     k ^= k >> 29; k *= 0xBF58476D1CE4E5B9ull; k ^= k >> 32;
     return k ? k : 1u;
 }
+static void nps_drop(nps_mesh* v)
+{
+    if (v->key && v->ibuf) pcd_be()->vbuf_release(g.be->user, v->ibuf);
+    if (v->key && v->vb && v->vb_own) pcd_be()->vbuf_release(g.be->user, v->vb);   /* (pc_draws) */
+    if (v->raw) { s_npsd[2] -= v->raw_bytes; free(v->raw); }
+    memset(v, 0, sizeof *v);
+}
+/* (skin-store) At each present: a slice of the table; what was not drawn for 2 minutes' worth of frames (10 s' worth
+ * while the table is over half full) goes, with its GPU index buffer. Before, an entry left only when another took its
+ * slot, so up to a table full of meshes (and their buffers) stayed for good. */
+static u32 s_nps_sw; static u64 s_nps_aged;
+static void eng_nps_sweep(void)
+{
+    if (s_nps_on <= 0 || !s_nps || !eng_skin_store_on()) return;
+    const u32 keep = s_nps_used > s_nps_n / 2u ? 600u : 7200u;
+    u32 out = 0;
+    for (u32 i = 0; i < s_nps_n / 512u && out < 32u; i++) {
+        nps_mesh* v = &s_nps[s_nps_sw];
+        s_nps_sw = (s_nps_sw + 1u) & (s_nps_n - 1u);
+        if (v->key && v->frame + keep < g.frames) { nps_drop(v); s_nps_used--; s_nps_aged++; out++; }
+    }
+}
+static int nps_grow(void)   /* (render spoons 4) twice the slots, rehashed */
+{
+    const u32 n2 = s_nps_n * 2u;
+    rsx_pcd_sync(PCD_WHY_SKIN);            /* (pc_draws) collected pieces name their entries */
+    nps_mesh* t = (nps_mesh*)calloc(n2, sizeof *t);
+    if (!t) { s_nps_cap = s_nps_n; return 0; }
+    u32 used = 0;
+    for (u32 i = 0; i < s_nps_n; i++) {
+        nps_mesh* o = &s_nps[i];
+        if (!o->key) continue;
+        const u32 b = (u32)(o->key ^ (o->key >> 32)) & (n2 - 1u);
+        nps_mesh* v = NULL;
+        for (u32 j = 0; j < 8u; j++) { nps_mesh* q = &t[(b + j) & (n2 - 1u)]; if (!q->key) { v = q; break; } }
+        if (!v) { nps_drop(o); continue; }
+        *v = *o; used++;
+    }
+    free(s_nps);
+    s_nps = t; s_nps_n = n2; s_nps_used = used; s_nsp.nps_grow++;
+    { static int n = 0; if (PS3_LOG_FIRST(n, 8)) fprintf(stderr, "[spoonfix] native skinned meshes: %u -> %u (frame %u)\n", n2 / 2u, n2, g.frames); }
+    return 1;
+}
 static nps_mesh* nps_find(u64 key, int make)
 {
-    const u32 b = (u32)(key ^ (key >> 32)) & (NPS_N - 1u);
-    nps_mesh* v = NULL;
-    for (u32 i = 0; i < 8u; i++) {
-        nps_mesh* q = &s_nps[(b + i) & (NPS_N - 1u)];
-        if (q->key == key) return q;
-        if (make && (!v || !q->key || q->frame < v->frame)) v = q;
+    for (;;) {
+        const u32 m = s_nps_n - 1u;
+        const u32 b = (u32)(key ^ (key >> 32)) & m;
+        nps_mesh* v = NULL;
+        for (u32 i = 0; i < 8u; i++) {
+            nps_mesh* q = &s_nps[(b + i) & m];
+            if (q->key == key) return q;
+            if (make && (!v || !q->key || q->frame < v->frame)) v = q;
+        }
+        if (!make || !v) return NULL;
+        if (v->key) {
+            const int hot = v->frame + 30u >= g.frames;
+            if ((hot || s_nps_used >= s_nps_n / 2u) && s_nps_n < s_nps_cap && nps_grow()) continue;
+            s_nsp.nps_ev++; if (hot) s_nsp.nps_hot++;
+        } else s_nps_used++;
+        nps_drop(v); v->key = key;
+        return v;
     }
-    if (!make || !v) return NULL;
-    if (v->key && v->ibuf) g.be->vbuf_release(g.be->user, v->ibuf);
-    if (v->raw) { s_npsd[2] -= v->raw_bytes; free(v->raw); }
-    memset(v, 0, sizeof *v); v->key = key;
-    return v;
 }
 /* after the engine drew an owned mesh (rsx_pcr_lists.c): the pass, its material (salted) and its mesh */
 static void nps_capture_body(u32 nidx);
+static void nps_bake(nps_mesh* me, const np_mat* m);   /* (pc_draws) pc_draws_exec.inc */
 void rsx_pcr_native_skin_capture(u32 nidx)
 {
+    s_np.last_m = NULL;                   /* (drawpath) */
     nps_capture_body(nidx);
     if (s_dl_skin_left) { s_dl.valid = 0; s_dl_skin_left = 0; }   /* a skinned draw's record: never the next draw's */
 }
 static void nps_capture_body(u32 nidx)
 {
     if (!nps_on() || !np_on() || !np_init() || !g_pcr_skin || !g_pcr_mesh_idx) return;
+    if (s_draw_went != s_draw_serial) { s_np.valid = 0; s_npsk.ok = 0; return; }   /* as rsx_pcr_native_capture */
+    if (__builtin_expect(s_prt.on, 0)) { s_np.valid = 0; s_npsk.ok = 0; return; }   /* (pc_draws) as rsx_pcr_native_capture */
     if (!s_npsk.ok || s_npsk.frame != g.frames) { s_npcx[0]++; return; }
     s_npsk.ok = 0;
     if (!s_dl.valid || s_dl.frame != g.frames || !s_dl.surf_ok || s_dl.n_targets == 0) { s_npcx[1]++; return; }
@@ -1011,19 +1421,19 @@ static void nps_capture_body(u32 nidx)
     memcpy(s_np.targets, s_dl.targets, sizeof s_np.targets);
     s_np.n_targets = s_dl.n_targets; s_np.zslot = s_dl.zslot; s_np.tkq = s_dl.tkq;
     s_np.nbumps = s_dl.nbumps; memcpy(s_np.bumps, s_dl.bumps, sizeof s_np.bumps);
-    s_np.sf = s_dl.sf; s_np.vpt = s_dl.vpt;
+    s_np.sf = s_dl.sf; s_np.vpt = s_dl.vpt; s_np.xf_ok = 0;
     s_np.pipeline = s_dl.pipeline; s_np.tex_sig = np_tex_sig(s_dl.textures, s_dl.samplers, s_dl.tex_mask);
     memcpy(s_np.dyn, s_dl.dyn, sizeof s_np.dyn); s_np.dyn_poly = s_dl.dyn_poly; s_np.dyn_clamp = s_dl.dyn_clamp;
-    s_np.valid = 1; s_np.full = 0;
+    s_np.valid = 1; s_np.full = 0; s_np_pser++;
     s_np.hud_v = s_pcr_hud_v; s_np.hud_w = s_pcr_hud_w;
     /* (small spoons 3) the pass kept for later lists too, as the plain capture keeps it: ~95-100 lists a frame in flight
      * start on a skinned piece, found no pass (their table slot was never written) and drew that piece the engine's way */
-    { np_pass* c = &s_npps[(u32)(s_np.pass_key ^ (s_np.pass_key >> 32)) & (NP_PASS_N - 1u)];
+    { np_pass* c = np_pass_slot(s_np.pass_key, 1);
       if (c->key != s_np.pass_key || c->frame != g.frames) s_nppn[2]++;
       c->key = s_np.pass_key; c->frame = g.frames; c->surf_gen = s_surf_gen; c->zgen = s_dl_zgen;
       memcpy(c->targets, s_np.targets, sizeof c->targets); c->n_targets = s_np.n_targets; c->zslot = s_np.zslot;
       c->tkq = s_np.tkq; c->nbumps = s_np.nbumps; memcpy(c->bumps, s_np.bumps, sizeof c->bumps);
-      c->sf = s_np.sf; c->vpt = s_np.vpt; c->hud_v = s_np.hud_v; c->hud_w = s_np.hud_w;
+      c->sf = s_np.sf; c->vpt = s_np.vpt; c->hud_v = s_np.hud_v; c->hud_w = s_np.hud_w; c->zmove = rsx_dsp_reg(&g.rsx, 0x0A28);
       c->tsig = s_dl.surf_ok ? np_pass_tsig(c->targets, c->n_targets, c->zslot, c->bumps, c->nbumps) : 0; }
     /* the material */
     if (!((s_dl.tex_ok || s_dl.zsnap_ok) && s_dl.pipeline && !s_dl.vtex_mask && s_dl.fp_constants && !s_dl.vpc_full)) {
@@ -1052,41 +1462,52 @@ static void nps_capture_body(u32 nidx)
     m->rs = s_dl.rs;
     m->zsn = s_dl.tex_ok ? (eng_zsnap_notes){ 0 } : s_dl.zsn;
     m->skin = 1; m->raw_n = (u8)dc.raw_n;
+    np_mat_own(m);
+    np_mat_rows(m);   /* (pc_draws) its order class */
     memcpy(m->raw_attr, dc.raw_attr, sizeof(rsx_be_raw_attr) * dc.raw_n);
-    m->raw_lhash = nps_lhash(dc.raw_attr, dc.raw_n);
+    const int stor = eng_skin_store_on();
+    const u32 atb = stor ? (u32)sizeof(rsx_be_raw_attr) * dc.raw_n : 0u;   /* (skin-store) the slots, kept after the data */
+    const u32 cs = stor ? nps_cslots(&m->layout, dc.raw_attr, dc.raw_n, nps_own()) : 0u;
+    m->raw_lhash = stor ? nps_lhash_noff(dc.raw_attr, dc.raw_n) ^ ((u64)cs << 32) : nps_lhash(dc.raw_attr, dc.raw_n);
     s_npsn[3]++;
     /* the mesh (+ this layout): the remapped indexes of this run and the converted vertex data, once */
     const u64 mk = nps_key(nidx) ^ m->raw_lhash;
-    const u64 dh = nps_hash(dc.raw_buf, dc.raw_bytes);
+    const u64 dh = stor ? nps_dhash(dc.raw_buf, dc.raw_bytes, dc.raw_attr, dc.raw_n, cs, s_npsk.n) : nps_hash(dc.raw_buf, dc.raw_bytes);
     nps_mesh* me = nps_find(mk ? mk : 1u, 0);
     if (me && me->ibuf && me->raw && me->icount == s_npsk.n_draw && me->e0 == s_npsk.e0 && me->n == s_npsk.n) {
         me->frame = g.frames;
         s_npsd[0]++;
-        if (me->raw_hash == dh && me->raw_bytes == dc.raw_bytes) { me->proven = 1; return; }
+        if (me->raw_hash == dh && me->raw_bytes == dc.raw_bytes) { me->proven = 1; nps_bake(me, m); return; }
         s_npsd[1]++;   /* the arrays changed since they were kept: an animated array -- the engine's way from now on */
         me->moves = 1;
         if (me->raw_bytes != dc.raw_bytes) {
-            u8* nb = (u8*)realloc(me->raw, dc.raw_bytes);
+            u8* nb = (u8*)realloc(me->raw, dc.raw_bytes + atb);
             if (!nb) return;
             s_npsd[2] += (u64)dc.raw_bytes - me->raw_bytes; me->raw = nb; me->raw_bytes = dc.raw_bytes;
         }
         memcpy(me->raw, dc.raw_buf, dc.raw_bytes); me->raw_hash = dh;
+        if (atb) { me->at = (rsx_be_raw_attr*)(me->raw + dc.raw_bytes); memcpy(me->at, dc.raw_attr, atb); me->cslots = (u16)cs; }
+        me->rcv = 0;                      /* (pc_draws) */
         return;
     }
     if (!s_npsk.n_draw || (u64)s_npsk.e0 + s_npsk.n > g_pcr_skin->numv) { s_npcx[4]++; return; }
-    u8* rb = (u8*)malloc(dc.raw_bytes);
+    u8* rb = (u8*)malloc(dc.raw_bytes + atb);
     if (!rb) return;
     const u32 ib = g.be->vbuf_create(g.be->user, g.indices, s_npsk.n_draw * 4u);
     if (!ib) { free(rb); return; }
     memcpy(rb, dc.raw_buf, dc.raw_bytes);
     if (!me) me = nps_find(mk ? mk : 1u, 1);
     else {
-        if (me->ibuf) g.be->vbuf_release(g.be->user, me->ibuf);
+        if (me->ibuf) pcd_be()->vbuf_release(g.be->user, me->ibuf);
+        if (me->vb && me->vb_own) pcd_be()->vbuf_release(g.be->user, me->vb);   /* (pc_draws) */
         if (me->raw) { s_npsd[2] -= me->raw_bytes; free(me->raw); }
     }
-    me->key = mk ? mk : 1u; me->idx = g_pcr_mesh_idx; me->mkey = g_pcr_skin->key; me->nidx = nidx; me->numv = g_pcr_skin->numv;
+    me->key = mk ? mk : 1u; me->uid = g_pcr_mesh_uid; me->mkey = g_pcr_skin->key; me->nidx = nidx; me->numv = g_pcr_skin->numv;
     me->e0 = s_npsk.e0; me->n = s_npsk.n; me->icount = s_npsk.n_draw; me->ibuf = ib; me->frame = g.frames;
     me->raw = rb; me->raw_bytes = dc.raw_bytes; me->raw_hash = dh; s_npsd[2] += dc.raw_bytes;
+    me->vb = 0; me->vb_own = 0; me->cvh = me->rcv = 0;
+    me->at = NULL; me->cslots = (u16)cs; if (atb) me->proven = me->moves = 0;
+    if (atb) { me->at = (rsx_be_raw_attr*)(rb + dc.raw_bytes); memcpy(me->at, dc.raw_attr, atb); }   /* (raw_bytes: a multiple of 16) */
     s_npsn[4]++;
 }
 
@@ -1101,11 +1522,97 @@ int rsx_pcr_native_draw(rsx_dispatch* e, u32 ix_off, u32 ix_fmt, u32 nidx)
     (void)e;
     return np_draw_common(0, ix_off, ix_fmt, nidx);
 }
+#include "pc_draws_exec.inc"   /* (pc_draws) PS3_PC_DRAWS: pcd_take / rsx_pcd_flush */
+/* (pc_draws) what a native draw does before it is drawn or collected, and after; also a compiled list's (pc_draws_fast.inc) */
+static const np_mat* s_np_lmat; static np_mesh* s_np_lmesh;   /* the objects of the last draw drawn here; NULL: it was not */
+static int np_draw_ready(np_mat* m, int* fpb_new)
+{
+    /* the draw, as the short tail draws a reused one (fd_draw_ex), on this material and this mesh */
+    eng_guest_programs_carry(m->vp, m->fp);
+    g.vpc_full = m->vpc_full; g.vpc_lo = m->vpc_lo; g.vpc_n = m->vpc_n;
+    g.fp_constants = m->fp_constants;
+    s_dbz.unit = 0; s_fbf.cand = 0; s_tex_volatile = 0; s_fbf.applied = m->fbf_applied;
+    for (u32 i = 0; i < s_np.nbumps && i < 8u; i++) g.surfaces[s_np.bumps[i]].stamp = ++s_surf_clock;
+    /* the fragment block: the program's constants, then fp_alpha -- per material, again only when what it is made of
+     * moved (the constant block, the shader window, the WPOS scale) */
+    const rsx_fp_constant_block* fc = m->fp_constants;
+    const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
+    const float wpos = rsx_fp_wpos_inv_y();
+    if (!m->fpb || m->fpb_src != fc || m->fpb_fill != m->fp_fill || m->fpb_win != win || m->fpb_wpos != wpos) {   /* (M3) fill */
+        const u32 nslots = fc->count ? fc->count : 1u, bytes = (nslots + 1u) * 16u;
+        /* (pc_draws) collected draws have their own copy (pcd_add) */
+        if (g_pcd_n && m->pcd_ser == s_pcd.ser && !s_pcd.fpb) rsx_pcd_flush(PCD_WHY_MAT);
+        if (m->fpb_cap < bytes) {
+            u8* nb = (u8*)realloc(m->fpb, bytes);
+            if (!nb) { s_npn[0]++; return 0; }
+            m->fpb = nb; m->fpb_cap = bytes;
+        }
+        memset(m->fpb, 0, bytes);
+        if (fc->count) memcpy(m->fpb, fc->values, fc->count * 16u);
+        float* alpha = (float*)(m->fpb + nslots * 16u);
+        alpha[0] = rsx_fp_alpha_ref(m->rs.alpha_ref_raw, m->rs.alpha_ref_format);
+        const int bottom = (win >> 12) & 1;
+        alpha[1] = bottom ? -1.0f : 1.0f; alpha[2] = bottom ? (float)(win & 0xFFFu) : 0.0f;
+        alpha[3] = wpos;
+        m->fpb_bytes = bytes; m->fpb_ver++; m->fpb_src = fc; m->fpb_fill = m->fp_fill; m->fpb_win = win; m->fpb_wpos = wpos;
+        *fpb_new = 1;
+    }
+    /* [up] the jitter by this draw's own state. It took the last engine draw's (s_jit_ok): a list that starts on a kept
+     * pass has had no engine draw yet, so a shadow map drawn after the scene was jittered, and scene draws after a
+     * shadow map or a full-screen pass were not -- the far skyline stood still while everything else moved, and no
+     * temporal upscaler or anti-aliasing could smooth it. PS3_PC_NP_JITTER=0: as before (A/B). */
+    static int np_jit = -1;
+    if (__builtin_expect(np_jit < 0, 0)) { const char* e = getenv("PS3_PC_NP_JITTER"); np_jit = !(e && *e == '0'); }
+    const int jit = np_jit ? eng_jitter_rule(s_np.targets[0], m->rs.depth_test != 0, m->rs.depth_write != 0) : g.be->get_jitter && s_jit_ok;
+    if (!s_np.xf_ok || s_np.xf_jit != jit) {   /* the pass's viewport transform, once per list (its jitter is the frame's) */
+        float* xf = s_np.xf;
+        xf[0] = 1; xf[1] = 1; xf[2] = 1; xf[3] = 0; xf[4] = 0; xf[5] = 0; xf[6] = 0; xf[7] = 0;
+        const rsx_dsp_surface* sf = &s_np.sf; const rsx_dsp_viewport* vp = &s_np.vpt;
+        const float W = sf->clip_w ? (float)sf->clip_w : (float)g.width, H = sf->clip_h ? (float)sf->clip_h : (float)g.height;
+        if (vp->scale[0] != 0.0f || vp->translate[0] != 0.0f) {
+            xf[0] = vp->scale[0] / (W * 0.5f); xf[1] = -(vp->scale[1] / (H * 0.5f)); xf[2] = vp->scale[2];
+            xf[4] = (vp->translate[0] - W * 0.5f) / (W * 0.5f); xf[5] = -((vp->translate[1] - H * 0.5f) / (H * 0.5f));
+            xf[6] = vp->translate[2];
+        }
+        if (jit) eng_jitter_add(xf);
+        s_np.xf_ok = 1; s_np.xf_jit = jit;
+    }
+    float* const xf = s_np.xf;    const u32 zslot = s_np.zslot;
+    if (zslot != ENG_INVALID && !g.zdepths[zslot].cleared) {
+        pcd_be()->clear_depth_stencil(g.be->user, g.zdepths[zslot].handle, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
+        g.zdepths[zslot].cleared = 1; g.zdepths[zslot].had_write = 0;
+    }
+    if (__builtin_expect(s_shc.ovr >= 0, 0) && zslot != ENG_INVALID && m->rs.depth_test && m->rs.depth_write)
+        eng_shc_slot_written(zslot, 2);   /* [shcache] before the draw */
+    return 1;
+}
+static void np_draw_done(np_mat* m, np_mesh* me)
+{
+    const u32 zslot = s_np.zslot;
+    if (!m->pipe_fixed) g.guest_draws++;
+    if (zslot != ENG_INVALID && m->rs.depth_test && m->rs.depth_write) {
+        g.zdepths[zslot].had_write = 1; g.zdepths[zslot].stamp = ++s_surf_clock; g.zdepths[zslot].kq = (u8)s_np.tkq;
+        g.zdepths[zslot].ndraw++;
+        eng_shres_note_draw(s_np.tkq, s_np.targets[0]);
+        g.zdepths[zslot].snapshot_valid = 0; g.zdepths[zslot].crop_z_valid = 0;
+        g.zdepths[zslot].snapshot_rgba_valid = 0; g.zdepths[zslot].crop_valid = 0;
+    }
+    /* the caches keep what is drawn (M1 step 2: they ask the meshes, np_bref_lastf) */
+    if (me && s_np_ownbuf <= 0) { me->vc->last_frame = g.frames; me->ic->last_frame = g.frames; }
+    s_dl.valid = 0;                       /* the backend now holds this draw's binds, not the delta engine's last draw's */
+    s_npn[6]++;
+}
 static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
 {
+    RT_SCOPE(RT_DRAW);
+    s_np_lmat = NULL; s_np_lmesh = NULL;
+    if (__builtin_expect(s_po.np, 0) && post_np()) return 0;   /* (post) a soft layer is waiting, or the effects target */
     if (__builtin_expect(g_np_stats < 0, 0)) { const char* s = getenv("PS3_PC_NATIVE_STATS"); g_np_stats = s && *s == '1'; }
     u64 _np_t = g_np_stats > 0 ? __builtin_ia32_rdtsc() : 0;
     const u32 nml_pos = s_nml > 0 ? ((s_nml_list << 11) | (s_nml_draw++ & 2047u)) : 0u;
+    const void* const prev_m = s_np.last_m;   /* (drawpath) set again only when this draw is drawn here */
+    s_np.last_m = NULL;
+    int rech = 0, fpb_new = 0;
     if (!s_np.valid && s_np_retry && s_npm && np_on()) {   /* (M3) the pass, now that the list wrote its registers */
         s_np_retry = 0;
         if (s_np_late < 0) { const char* le = getenv("PS3_PC_NP_LATE"); s_np_late = !(le && le[0] == '0'); }
@@ -1121,7 +1628,7 @@ static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
     /* a draw of its own for the engine's per-draw caches (the texture units decoded once per draw, the programs
      * looked up once per draw): without it a recheck read the previous draw's units */
     if (++s_draw_serial == 0) s_draw_serial = 1;
-    if ((s_wide_box && s_hud_after) || !g.be->bind_vs_constants_range || (g.be->set_hud && s_fd_hud_block != 0) ||
+    if ((s_wide_box && s_hud_after) || !g.be->bind_vs_constants_range || s_fd_hud_block != 0 ||
         __atomic_load_n(&s_fd_skipfp, __ATOMIC_RELAXED) > 1 || s_dl_verify || s_fd_verify) { s_npn[0]++; return 0; }
     /* the material */
     np_mat* m = np_mat_slot(skin ? (np_mat_key() ^ nps_salt()) : np_mat_key(), 0);
@@ -1131,20 +1638,21 @@ static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
         /* made in another frame (or something moved since): checked again -- the live switches, the programs by
          * content, and the textures bound again through the engine's own texture stage (its per-frame content
          * checks, the texture table) to the very handles and samplers the material holds; then good for the frame */
-        if (!np_mat_recheck(m)) { s_npn[2]++; return 0; }
+        const u64 osig = m->tex_sig;
+        const int owned = np_mat_owned(m);                                    /* (pc_draws_mats.inc) its textures say so */
+        if (!owned || s_mats > 1) {
+            if (g_pcd_n && m->pcd_ser == s_pcd.ser) rsx_pcd_flush(PCD_WHY_MAT);   /* (pc_draws) collected draws hold it as it was */
+            const int ok = np_mat_recheck(m);
+            s_mats_st[1]++;
+            if (owned && (!ok || m->tex_sig != osig) && s_mats_st[5]++ < 8u)
+                fprintf(stderr, "[draws] CHECK: material %016llx was good by ownership, its full check says %s\n", (unsigned long long)m->key, ok ? "other textures" : "no");
+            if (!ok) { s_npn[2]++; return 0; }
+            rech = 1;
+        }
         s_npn[5]++;
     }
     if (m->zsn.n && !eng_zsnap_check(&m->zsn)) { s_npn[2]++; return 0; }   /* (M3) a depth snapshot moved */
-    if (s_np_fps && m->fp) {   /* (M3) the list's program (looked up again only if 0x08E4 / 0x1EA0 moved) is the material's */
-        if (rsx_dsp_reg(&g.rsx, 0x08E4) != s_np_fpl_reg || rsx_dsp_reg(&g.rsx, 0x1EA0) != s_np_fpl_loc) { np_fp_track(); s_np_fpl_moves++; }
-        const eng_fp_memo* fl = s_np_fpl;
-        if (!fl || fl->fill != s_np_fpl_fill) { s_npn[2]++; return 0; }   /* its entry was refilled since: the engine's way */
-        if (fl != m->fp || fl->fill != m->fp_fill) {
-            if (m->pipe_fixed || fl->structural != m->fp_struct || fl->size != m->fp_size) { s_npn[2]++; return 0; }
-            m->fp = fl; m->fp_constants = &fl->constants; m->fp_loc = fl->loc; m->fp_off = fl->off; m->fp_fill = fl->fill;
-            s_nprc[9]++;
-        }
-    }
+    if (!np_fp_take(m)) { s_npn[2]++; return 0; }
     NPT(0);
     /* the mesh */
     np_mesh* me = NULL;
@@ -1154,7 +1662,7 @@ static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
         if (s_nps_verify && (g.frames & 1u)) { s_npsd[3]++; return 0; }   /* the engine's way: its capture compares the kept data */
         const u64 mk = nps_key(nidx) ^ m->raw_lhash;
         ms = nps_find(mk ? mk : 1u, 0);
-        if (!ms || !ms->ibuf || !ms->raw || ms->idx != g_pcr_mesh_idx || ms->mkey != g_pcr_skin->key || ms->numv != g_pcr_skin->numv ||
+        if (!ms || !ms->ibuf || !ms->raw || ms->uid != g_pcr_mesh_uid || ms->mkey != g_pcr_skin->key || ms->numv != g_pcr_skin->numv ||
             (u64)ms->e0 + ms->n > g_pcr_skin->numv) { s_npn[3]++; s_npsn[2]++; return 0; }
         if (!ms->proven || ms->moves) { s_npsd[ms->moves ? 5 : 4]++; s_npn[3]++; return 0; }
         if (((g.frames + (u32)(ms->key >> 7)) & (NPS_RECHECK - 1u)) == 0u) { s_npsd[3]++; return 0; }   /* this mesh's recheck frame */
@@ -1182,53 +1690,53 @@ static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
         return 0;
     }
 
-    /* the draw, as the short tail draws a reused one (fd_draw_ex), on this material and this mesh */
-    eng_guest_programs_carry(m->vp, m->fp);
-    g.vpc_full = m->vpc_full; g.vpc_lo = m->vpc_lo; g.vpc_n = m->vpc_n;
-    g.fp_constants = m->fp_constants;
-    s_dbz.unit = 0; s_fbf.cand = 0; s_tex_volatile = 0; s_fbf.applied = m->fbf_applied;
-    for (u32 i = 0; i < s_np.nbumps && i < 8u; i++) g.surfaces[s_np.bumps[i]].stamp = ++s_surf_clock;
-    /* the fragment block: the program's constants, then fp_alpha -- per material, again only when what it is made of
-     * moved (the constant block, the shader window, the WPOS scale) */
-    const rsx_fp_constant_block* fc = m->fp_constants;
-    const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
-    const float wpos = rsx_fp_wpos_inv_y();
-    if (!m->fpb || m->fpb_src != fc || m->fpb_fill != m->fp_fill || m->fpb_win != win || m->fpb_wpos != wpos) {   /* (M3) fill */
-        const u32 nslots = fc->count ? fc->count : 1u, bytes = (nslots + 1u) * 16u;
-        if (m->fpb_cap < bytes) {
-            u8* nb = (u8*)realloc(m->fpb, bytes);
-            if (!nb) { s_npn[0]++; return 0; }
-            m->fpb = nb; m->fpb_cap = bytes;
-        }
-        memset(m->fpb, 0, bytes);
-        if (fc->count) memcpy(m->fpb, fc->values, fc->count * 16u);
-        float* alpha = (float*)(m->fpb + nslots * 16u);
-        alpha[0] = rsx_fp_alpha_ref(m->rs.alpha_ref_raw, m->rs.alpha_ref_format);
-        const int bottom = (win >> 12) & 1;
-        alpha[1] = bottom ? -1.0f : 1.0f; alpha[2] = bottom ? (float)(win & 0xFFFu) : 0.0f;
-        alpha[3] = wpos;
-        m->fpb_bytes = bytes; m->fpb_src = fc; m->fpb_fill = m->fp_fill; m->fpb_win = win; m->fpb_wpos = wpos;
+    /* (pc_draws) the collected draws stay collected while this one is of their pass, and, when it is drawn at once (a
+     * skinned mesh), while it may go before them: all of one order-free class, its own */
+    const int coll = pcd_on();
+    const int cs = skin && coll && pcd_skin_on() && pcd_skin_ok(m, ms);   /* a piece of a character that can be collected too */
+    if (g_pcd_n) {
+        if (!pcd_same_pass() || g_eng_city_due) rsx_pcd_flush(PCD_WHY_PASS);
+        else if (skin && !cs && !pcd_may_pass(m, ms)) rsx_pcd_flush(PCD_WHY_SKIN);
     }
+
+    if (!np_draw_ready(m, &fpb_new)) return 0;
     const u32 fp_bytes = m->fpb_bytes;
-    if (!s_np.xf_ok) {   /* the pass's viewport transform, once per list (its jitter is the frame's) */
-        float* xf = s_np.xf;
-        xf[0] = 1; xf[1] = 1; xf[2] = 1; xf[3] = 0; xf[4] = 0; xf[5] = 0; xf[6] = 0; xf[7] = 0;
-        const rsx_dsp_surface* sf = &s_np.sf; const rsx_dsp_viewport* vp = &s_np.vpt;
-        const float W = sf->clip_w ? (float)sf->clip_w : (float)g.width, H = sf->clip_h ? (float)sf->clip_h : (float)g.height;
-        if (vp->scale[0] != 0.0f || vp->translate[0] != 0.0f) {
-            xf[0] = vp->scale[0] / (W * 0.5f); xf[1] = -(vp->scale[1] / (H * 0.5f)); xf[2] = vp->scale[2];
-            xf[4] = (vp->translate[0] - W * 0.5f) / (W * 0.5f); xf[5] = -((vp->translate[1] - H * 0.5f) / (H * 0.5f));
-            xf[6] = vp->translate[2];
-        }
-        if (g.be->get_jitter && s_jit_ok) eng_jitter_add(xf);
-        s_np.xf_ok = 1;
-    }
-    float* const xf = s_np.xf;    const u32 zslot = s_np.zslot;
-    if (zslot != ENG_INVALID && !g.zdepths[zslot].cleared) {
-        g.be->clear_depth_stencil(g.be->user, g.zdepths[zslot].handle, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
-        g.zdepths[zslot].cleared = 1; g.zdepths[zslot].had_write = 0;
-    }
+    float* const xf = s_np.xf; const u32 zslot = s_np.zslot;
     NPT(2);
+    int sk_set = 0;                       /* (pc_draws) collected: recorded with its batch */
+    /* (city) a draw that teaches a material is drawn at once: its binds are read back */
+    if (coll && !skin && !g_eng_city_due) { pcd_dyn d; pcd_dyn_regs(&d, m); pcd_take(m, me, xf, &d); NPT(6); goto np_drawn; }
+    if (cs) {
+        rsx_be_skin sk;
+        eng_set_skin(ms->e0, ms->n); sk_set = 1;
+        if (g.be->skin_take(g.be->user, m->pipeline, &sk)) { pcd_take_skin(m, ms, xf, &sk); s_npsn[0]++; NPT(6); goto np_drawn; }
+        rsx_pcd_sync(PCD_WHY_SKIN);       /* nothing prepared for it: below, as ever */
+    }
+    /* (drawpath) PS3_PC_DRAWRUN: the same material as the previous native draw, nothing else moved -> appended to the
+     * backend's open run of it; the backend refuses (0, nothing done) when its side moved, then the normal way */
+    if (__builtin_expect(s_drun < 0, 0)) {
+        const char* e = getenv("PS3_PC_DRAWRUN"); s_drun = !(e && *e == '0');
+        fprintf(stderr, "[pcr-native] draws of one material appended to the GPU's merged run (PS3_PC_DRAWRUN): %s\n", s_drun ? "on" : "off");
+    }
+    if (!skin && prev_m == (const void*)m && s_drun > 0 && g.be->draw_run_append) {
+        const u32 sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL), sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+        const u32 sr = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF);
+        const u32 pf = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FILL), ps = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_SCALE),
+                  pb = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
+        const int po = __atomic_load_n(&s_poly_offset, __ATOMIC_RELAXED), cl = __atomic_load_n(&s_depth_clamp, __ATOMIC_RELAXED);
+        if (!rech && !fpb_new && !s_np.full && m->pipeline == s_np.pipeline && m->tex_sig == s_np.tex_sig &&
+            sh == s_np.dyn[0] && sv == s_np.dyn[1] && sr == s_np.dyn[2] &&
+            (!g.be->set_depth_bias || (pf == s_np.dyn[3] && ps == s_np.dyn[4] && pb == s_np.dyn[5] && po == s_np.dyn_poly)) &&
+            (!g.be->set_depth_clamp || cl == s_np.dyn_clamp)) {
+            if (g.be->draw_run_append(g.be->user, g.rsx.constants, g.vpc_lo, g.vpc_n, xf, 8u * sizeof(float), ENG_VP_CB_BYTES,
+                                      g.rsx.const_gen, me->vbuf, me->vcount, me->stride, me->ibuf, me->icount)) {
+                s_drun_n[0]++;
+                NPT(6);
+                goto np_drawn;
+            }
+            s_drun_n[1]++;
+        } else s_drun_n[2]++;
+    }
     if (s_np.full) {   /* a kept pass: what the engine's whole tail binds for the pass, once for the list */
         u32 handles[RSX_BE_MAX_COLOR_TARGETS];
         for (u32 i = 0; i < s_np.n_targets; i++) handles[i] = g.surfaces[s_np.targets[i]].handle;
@@ -1268,28 +1776,31 @@ static int np_draw_common(int skin, u32 ix_off, u32 ix_fmt, u32 nidx)
     /* the backend's fast record when it holds (nothing bound since its last draw but this draw's buffers and
      * constants: it checks that itself and records in full otherwise) */
     if (skin) {   /* (small spoons 2) the palette of this draw, the owned rows of the run, the indexes on the GPU */
-        g.be->set_skin(g.be->user, g_pcr_skin_pal, g_pcr_skin->npal * 3u, g_pcr_skin_vtx + (size_t)ms->e0 * 16u, ms->n * 4u);
-        g.be->draw_raw_ib(g.be->user, RSX_TOPOLOGY_TRIANGLES, m->raw_attr, m->raw_n, ms->raw, ms->raw_bytes, ms->n, ms->ibuf, ms->icount);
+        if (!sk_set) eng_set_skin(ms->e0, ms->n);
+        if (g_np_stats > 0) g_nsk[9] += __builtin_ia32_rdtsc() - _np_t;
+        if (ms->at && pcd_skin_on()) (void)nps_regs(ms, m);
+        else if (ms->at)
+            for (u32 c = ms->cslots; c; c &= c - 1u) {   /* (skin-store) the register values as they are now */
+                const u32 i = (u32)__builtin_ctz(c);
+                float v[4]; nps_const(m->layout.attrs[i], v);
+                memcpy(ms->raw + ms->at[i].offset, v, 16);
+            }
+        g.be->draw_raw_ib(g.be->user, RSX_TOPOLOGY_TRIANGLES, ms->at ? ms->at : m->raw_attr, m->raw_n, ms->raw, ms->raw_bytes, ms->n, ms->ibuf, ms->icount);
         if (rsx_vk_raw_ib_failed()) { s_npsn[5]++; s_dl.valid = 0; return 0; }   /* not drawn: the engine's way (binds stay valid) */
         s_npsn[0]++;
     } else if (g.be->draw_vbuf_ib_again) g.be->draw_vbuf_ib_again(g.be->user, RSX_TOPOLOGY_TRIANGLES, me->vbuf, me->vcount, me->stride, me->ibuf, me->icount);
     else g.be->draw_vbuf_ib(g.be->user, RSX_TOPOLOGY_TRIANGLES, me->vbuf, me->vcount, me->stride, me->ibuf, me->icount);
     NPT(6);
-    if (!m->pipe_fixed) g.guest_draws++;
-    if (zslot != ENG_INVALID && m->rs.depth_test && m->rs.depth_write) {
-        g.zdepths[zslot].had_write = 1; g.zdepths[zslot].stamp = ++s_surf_clock; g.zdepths[zslot].kq = (u8)s_np.tkq;
-        eng_shres_note_draw(s_np.tkq, s_np.targets[0]);
-        g.zdepths[zslot].snapshot_valid = 0; g.zdepths[zslot].crop_z_valid = 0;
-        g.zdepths[zslot].snapshot_rgba_valid = 0; g.zdepths[zslot].crop_valid = 0;
-    }
-    /* the caches keep what is drawn (M1 step 2: they ask the meshes, np_bref_lastf) */
-    if (!skin && s_np_ownbuf <= 0) { me->vc->last_frame = g.frames; me->ic->last_frame = g.frames; }
-    s_dl.valid = 0;                       /* the backend now holds this draw's binds, not the delta engine's last draw's */
-    s_npn[6]++;
+np_drawn:
+    ENG_CITY_DREW();
+    np_draw_done(m, me);
+    s_np.last_m = skin ? NULL : (const void*)m;   /* (drawpath) the next draw may append to this one's run */
+    if (!skin) { s_np_lmat = m; s_np_lmesh = me; }
     NPT(7);
-    if (g_np_stats > 0) g_nst_n++;
+    if (g_np_stats > 0) { g_nst_n++; if (skin) g_nsk[8]++; }
     return 1;
 }
+#include "pc_draws_fast.inc"   /* (pc_draws) PS3_PC_DRAWS_LISTS: a compiled list's draw */
 
 /* rsx_pcr_lists.c's [pcr-native] line adds this one */
 void rsx_pcr_native_report(u32 frame)
@@ -1301,6 +1812,10 @@ void rsx_pcr_native_report(u32 frame)
     fprintf(stderr, "[pcr-native] executor per frame: native draws %.0f | declined: off/conditions %.0f, material new %.0f, "
             "material stale %.0f (rechecked ok %.0f), mesh new %.0f, mesh stale %.0f | captured: materials %.0f, meshes %.0f, refused %.0f / %.0f\n",
             D(6), D(0), D(1), D(2), D(5), D(3), D(4), D(8), D(9), D(10), D(11));
+    { static u64 pd[3];   /* (drawpath) */
+      fprintf(stderr, "[pcr-native] PS3_PC_DRAWRUN per frame: appended to the GPU's merged run %.0f, refused by the backend %.0f,"
+              " same material but state moved %.0f\n", (s_drun_n[0] - pd[0]) / f, (s_drun_n[1] - pd[1]) / f, (s_drun_n[2] - pd[2]) / f);
+      memcpy(pd, s_drun_n, sizeof pd); }
     { static u64 pr[5]; fprintf(stderr, "[pcr-native] materials refused per frame: textures not ok %.1f, no pipeline %.1f, vertex textures %.1f, no fp block %.1f, vp constants full %.1f\n",
         (s_nprf[0] - pr[0]) / f, (s_nprf[1] - pr[1]) / f, (s_nprf[2] - pr[2]) / f, (s_nprf[3] - pr[3]) / f, (s_nprf[4] - pr[4]) / f);
       memcpy(pr, s_nprf, sizeof pr);
@@ -1313,9 +1828,18 @@ void rsx_pcr_native_report(u32 frame)
         (s_nppn[0] - pp[0]) / f, (s_nppn[1] - pp[1]) / f, (s_nppn[3] - pp[3]) / f, (s_nppn[4] - pp[4]) / f, (s_nppn[5] - pp[5]) / f,
         (s_nppn[2] - pp[2]) / f, (double)(s_np_late_n[0] - pl[0]) / f, (double)(s_np_late_n[1] - pl[1]) / f, (s_nppn[6] - pp[6]) / f,
         (double)(u32)(s_surf_gen - lsg) / f, (double)(u32)(s_dl_zgen - lzg) / f);
-      memcpy(pp, s_nppn, sizeof pp); memcpy(pl, s_np_late_n, sizeof pl); lsg = s_surf_gen; lzg = s_dl_zgen; }
+      memcpy(pp, s_nppn, sizeof pp); memcpy(pl, s_np_late_n, sizeof pl); lsg = s_surf_gen; lzg = s_dl_zgen;
+      static u64 pz; fprintf(stderr, "[pcr-native] passes whose heights moved (PS3_PC_NP_ZMOVE=%d): %.1f lists a frame began on a kept one; compared since the start: %llu passes, %llu materials, %llu different\n",
+                             s_np_zmove, (s_npz_n[0] - pz) / f, (unsigned long long)s_npz_n[1], (unsigned long long)s_npz_n[2], (unsigned long long)s_npz_n[3]); pz = s_npz_n[0]; }
 #undef D
     memcpy(p, s_npn, sizeof p);
+    fprintf(stderr, "[spoonfix] native frame %u (cumulative): passes %u slots, thrown out %llu (drawn in the last 30 frames %llu), "
+            "grown %llu | materials %u, thrown out %llu (hot %llu), grown %llu | skinned meshes %u, thrown out %llu (hot %llu), grown %llu, %u in use, aged out %llu\n",
+            frame, s_npps_n, (unsigned long long)s_nsp.pass_ev, (unsigned long long)s_nsp.pass_hot, (unsigned long long)s_nsp.pass_grow,
+            s_npm_n, (unsigned long long)s_nsp.mat_ev, (unsigned long long)s_nsp.mat_hot, (unsigned long long)s_nsp.mat_grow,
+            s_nps ? s_nps_n : 0u, (unsigned long long)s_nsp.nps_ev, (unsigned long long)s_nsp.nps_hot, (unsigned long long)s_nsp.nps_grow,
+            s_nps_used, (unsigned long long)s_nps_aged);
+    pcd_report(600.0);
     nml_report();
     if (s_nps_on > 0) { static u64 q[8], qc[6], qd[6]; fprintf(stderr, "[pcr-skin] per frame: skinned owned meshes drawn natively %.1f | declined: no material %.1f,"
         " no mesh %.1f, backend refused %.1f | captured: materials %.1f, meshes %.1f | capture skipped: no engine skin draw %.1f,"
@@ -1346,6 +1870,13 @@ void rsx_pcr_native_report(u32 frame)
                     (g_nst[4] - q[4]) / tpn / n, (g_nst[5] - q[5]) / tpn / n, (g_nst[6] - q[6]) / tpn / n, (g_nst[7] - q[7]) / tpn / n,
                     (g_nst[8] - q[8]) / tpn / 1e6 / f, (g_nst[9] - q[9]) / tpn / 1e6 / f);
         }
+        { static u64 k[16]; u64 d[16]; for (int i = 0; i < 16; i++) { d[i] = g_nsk[i] - k[i]; k[i] = g_nsk[i]; }   /* (skin-store) */
+          if (t0n && d[8] && d[11]) {
+              const double tpn = (double)(nowc - t0c) / (double)(nowns - t0n), n = (double)d[8] * tpn, ln = (double)d[11] * tpn;
+              fprintf(stderr, "[pcr-skin] stages ns/skinned native draw (%.0f draws/frame): keys+material %.0f, mesh %.0f, prep %.0f, binds %.0f, constants %.0f, dynamic %.0f,"
+                      " draw call %.0f (set_skin %.0f of it), after %.0f | a list with a skinned piece (%.0f/frame) %.0f ns whole, %.0f its pick-up\n",
+                      (double)d[8] / f, d[0] / n, d[1] / n, d[2] / n, d[3] / n, d[4] / n, d[5] / n, d[6] / n, d[9] / n, d[7] / n, (double)d[11] / f, d[10] / ln, d[12] / ln);
+          } }
         t0n = nowns; t0c = nowc; memcpy(q, g_nst, sizeof q); qn = g_nst_n;
     }
     if (s_npv > 0) {

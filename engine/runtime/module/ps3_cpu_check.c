@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps3emu/ps3_title.h"
 #include "ps3emu/ps3_cpu.h"
 
 #if defined(_WIN32)
@@ -86,6 +87,7 @@ static void detect(ps3_cpu_info* c)
     if (!BIT(ecx1, 29)) add(c->missing_v3, sizeof c->missing_v3, "F16C");
     if (BIT(ecx1, 28) && !osymm)
         add(c->missing_v3, sizeof c->missing_v3, "AVX-enabled-by-the-OS");
+    c->avx = BIT(ecx1, 28) && osymm;
 #undef BIT
     c->real_level = c->missing_v2[0] ? 1 : c->missing_v3[0] ? 2 : 3;
 #else
@@ -110,7 +112,7 @@ static void say(const char* msg)
     fflush(stderr);
 #if defined(_WIN32)
     const char* quiet = getenv("PS3_NO_MSGBOX");
-    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "inFAMOUS 2 port", MB_OK | MB_ICONERROR);
+    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, PS3_TITLE_PORT, MB_OK | MB_ICONERROR);
 #endif
 }
 
@@ -120,13 +122,13 @@ void ps3_cpu_require_engine(void)
     if (checked) return;
     checked = 1;
     const ps3_cpu_info* c = ps3_cpu_get();
+    if (c->level >= 2) return;                  /* (the log's first lines say which processor it is: runtime/diag/ps3_start_block.c) */
     fprintf(stderr, "[cpu] %s (%s): x86-64-v%d%s%s%s%s\n", c->brand, c->vendor, c->real_level,
             c->level != c->real_level ? ", run as v" : "", c->level != c->real_level ? (c->level == 2 ? "2 (PS3_CPU_LEVEL)" : "1 (PS3_CPU_LEVEL)") : "",
             c->missing_v3[0] ? "; missing for v3: " : "", c->missing_v3);
-    if (c->level >= 2) return;
     char msg[1024];
     snprintf(msg, sizeof msg,
-             "The inFAMOUS 2 port cannot run on this processor.\n\n"
+             "The " PS3_TITLE_PORT " cannot run on this processor.\n\n"
              "Processor: %s\nMissing: %s\n\n"
              "It needs a 64-bit processor with SSE4.2 and POPCNT (x86-64-v2): Intel Core from 2009 "
              "(Nehalem) on, AMD from 2011 (Bulldozer, Jaguar) on. AVX2 is not required, but it is "

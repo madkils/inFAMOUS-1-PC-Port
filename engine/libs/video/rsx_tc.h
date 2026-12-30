@@ -48,7 +48,7 @@ enum {
     TC_FBF1X,         /* PS3_RSX_FBF1X: framebuffer fetch (the decals read their own targets in the pass, no
                          copies, no pass breaks) also at render scale 1.0, where it used to copy three whole
                          targets before every decal draw. Explicit PS3RECOMP_ENG_FBFETCH wins. Default on,
-                         off on AMD (its copy path stays, the #27 history) */
+                         off with MSAA; on AMD on since 2026-12-26, measured on an NVIDIA card with that vendor's path, not run on one of AMD's */
     TC_GROWBUF,       /* PS3_RSX_GROWBUF: program memo copies keep their buffer (grow-only) instead of a heap
                          realloc per memo miss (~170 a frame at the dock: 1.3% of the RSX thread in the heap) */
     TC_FLIPFIRST,     /* PS3_RSX_FLIPFIRST [fix07]: the split walker never walks on past a flip request. A caught-up

@@ -4,7 +4,6 @@
  */
 #include "rsx_tc.h"
 #include "rsx_dispatch.h"
-#include "../../runtime/platform/host_place.h"   /* ps3_host_core_scarce: the split's default */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +26,11 @@ static unsigned long long tc_ms(void)
 static const struct { const char* env; int def; const char* what; } s_tc_tab[TC_N] = {
     [TC_LBLWAIT] = { "PS3_RSX_LBLWAIT", 1, "split acquires wait only for a queued write of their label" },
     [TC_WALKON]  = { "PS3_RSX_WALKON",  1, "split walker keeps walking while the engine thread works" },
-    [TC_SPLIT]   = { "PS3_RSX_SPLIT",  -1, "FIFO walker + dispatch / draw engine on two threads (default: on unless cores are scarce)" },
+    [TC_SPLIT]   = { "PS3_RSX_SPLIT",  -1, "FIFO walker + dispatch / draw engine on two threads (default: on)" },
     [TC_BT]      = { "PS3_RSX_BT",      0, "backend draw work on the recording worker" },
     [TC_SPWAKE]  = { "PS3_RSX_SPWAKE",  1, "split exec thread wakes the walker only when its wait is over" },
     [TC_BARBATCH]= { "PS3_RSX_BARBATCH",-1, "Vulkan barriers the GPU does not need left out (default: on, off on AMD)" },
-    [TC_FBF1X]   = { "PS3_RSX_FBF1X",   -1, "framebuffer fetch at render scale 1.0 too (default: on, off on AMD)" },
+    [TC_FBF1X]   = { "PS3_RSX_FBF1X",   -1, "framebuffer fetch at render scale 1.0 too (default: on, off with MSAA)" },
     [TC_GROWBUF] = { "PS3_RSX_GROWBUF", 1, "program memo buffers grow-only (no realloc per miss)" },
     [TC_FLIPFIRST]={ "PS3_RSX_FLIPFIRST",1, "split walker never walks on past a flip request" },
 };
@@ -46,7 +45,15 @@ static void tc_init(void)
         /* -1: on with cores to spare (>= 8 physical: PS3_CORE_SCARCE_BELOW), off on a small CPU,
          * where a second busy RSX thread and its walk-on polling would take a core the main and
          * job threads need. Measured (2026-11-16, 13600K, runner on): city +3..+14%, fight +11/-1%. */
-        if (s_tc_val[i] < 0 && i == TC_SPLIT) s_tc_val[i] = !ps3_host_core_scarce();
+        /* (cpu-big-bites-2, 2026-12-04) Windows: on with scarce cores too. A player's i5-9400 (6C/6T) ABBA gave
+         * +26-34% fps and 1% low with the split + PS3_PLACE_PRIO + PS3_HIGHQOS; here (13600K cut down, the three
+         * together): 4C/8T m08 +6% fps / +6% low, m07 +3.5% / +3%, p99 -18%; 6 E-cores m04 +1% fps, p99 -11%,
+         * RSX drain -30%; 6 P-cores m07 +9% / +9%, m08 -2%.
+         * (GitHub #165, 2026-12-04) Linux too: a Ryzen 5 3600 (6C/12T) at Detail distance High was held at 41 fps by
+         * the one RSX thread (main ~70% idle, split off by the old rule). Home box (i9-10900 held to 6C/12T with
+         * taskset, RX 550, docks at High, 2 alternating pairs): split on +0.4..+4.5% fps, 1% low +0..+6% in each
+         * of the 4 windows, never worse (that box's GPU caps it near 27 fps, so the CPU side gains are muted). */
+        if (s_tc_val[i] < 0 && i == TC_SPLIT) s_tc_val[i] = 1;
     }
     __atomic_store_n(&s_tc_init, 1, __ATOMIC_RELEASE);
 }
@@ -130,9 +137,11 @@ u64 rsx_tc_state_hash(const rsx_dispatch* r)
     return tc_hash_words(sc, sizeof sc, h);
 }
 
-u64 g_rsx_tc_ref;
-u32 g_rsx_tc_src;
-u32 g_rsx_tc_src_exec = ~0u;
+/* a cache line each: the exec thread stores the first and the last at every END, the walker reads the second at every
+ * event and s_dg_mode (beside the last) at every END */
+__attribute__((aligned(64))) u64 g_rsx_tc_ref;
+__attribute__((aligned(64))) u32 g_rsx_tc_src;
+__attribute__((aligned(64))) u32 g_rsx_tc_src_exec = ~0u;
 static volatile u64 s_src_n[512];
 void rsx_tc_src_draw(u32 src) { __atomic_add_fetch(&s_src_n[src & 511u], 1, __ATOMIC_RELAXED); }
 static u64 s_pair[2];

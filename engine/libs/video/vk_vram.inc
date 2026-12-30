@@ -41,6 +41,7 @@ static struct {
     vk_vram_ent  tab[VK_VRAM_TAB];
     char         lock;
     u32          n, lost, fails;
+    u32          short_of;                    /* allocations of the card's own memory that failed */
     VkDeviceSize heap_bytes[VK_MAX_MEMORY_HEAPS];
     VkDeviceSize tag_bytes[VK_VRAM_TAGS];     /* device-local only */
     VkDeviceSize peak_dl;                     /* the most device-local bytes held at once */
@@ -116,18 +117,15 @@ static VkResult vk_vram_alloc_tag(VkDevice d, const VkMemoryAllocateInfo* ai, co
         vk_vram_note(*out, ai->allocationSize, ai->memoryTypeIndex, tag);
     } else if (r != VK_SUCCESS) {
         const u32 n = __atomic_add_fetch(&s_vram.fails, 1u, __ATOMIC_RELAXED);
-        if (n <= 16u || !(n & 255u)) {
-            VkDeviceSize use = 0, bud = 0;
-            const int b = vk_vram_budget(&use, &bud);
-            fprintf(stderr, "[vram] allocation #%u FAILED (VkResult %d): %llu KB in memory type %u (heap %d)%s; "
-                    "this game holds %llu MB of the GPU's own memory%s",
-                    n, (int)r, (unsigned long long)(ai->allocationSize >> 10), ai->memoryTypeIndex,
-                    vk_vram_heap_of(ai->memoryTypeIndex), tag == VK_VRAM_TAG_PFX ? " [postfx]" : "",
+        if (vk_vram_heap_of(ai->memoryTypeIndex) == s_vram.dl_heap) __atomic_add_fetch(&s_vram.short_of, 1u, __ATOMIC_RELAXED);
+        VkDeviceSize use = 0, bud = 0;
+        if (n <= 3u) vk_vram_budget(&use, &bud);     /* (the later ones are only counted) */
+        ps3_problem("graphics memory", "%llu KB refused (VkResult %d, type %u, heap %d%s); the game holds %llu MB, "
+                    "the driver says %llu MB in use of %llu MB",
+                    (unsigned long long)(ai->allocationSize >> 10), (int)r, ai->memoryTypeIndex,
+                    vk_vram_heap_of(ai->memoryTypeIndex), tag == VK_VRAM_TAG_PFX ? ", post effects" : "",
                     s_vram.dl_heap >= 0 ? (unsigned long long)(s_vram.heap_bytes[s_vram.dl_heap] >> 20) : 0ull,
-                    b ? "" : "\n");
-            if (b) fprintf(stderr, "; the driver: %llu MB in use of a %llu MB budget\n",
-                           (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20));
-        }
+                    (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20));
     }
     return r;
 }
@@ -149,6 +147,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_vram_gdpa(VkDevice d, const c
         if (!strcmp(name, "vkAllocateMemory")) return (PFN_vkVoidFunction)vk_vram_alloc_pfx;
         if (!strcmp(name, "vkFreeMemory"))     return (PFN_vkVoidFunction)vk_vram_free;
     }
+    if (name) { const PFN_vkVoidFunction f = vk_made_fn(d, name); if (f) return f; }     /* (city-ahead) */
     return pvkGetDeviceProcAddr(d, name);
 }
 
@@ -232,8 +231,8 @@ static void vk_vram_collect(vk_vram_parts* v)
             }
         }
     }
-    v->n_slab_blocks = s_ts.nblocks;
-    v->slab = (VkDeviceSize)s_ts.nblocks * VK_TS_BLOCK;
+    v->n_slab_blocks = s_ts.nheld;
+    v->slab = (VkDeviceSize)s_ts.nheld * VK_TS_BLOCK;
     for (u32 k = 0; k < s_imgpool_n; k++) v->pool += vk_vram_size_of(s_imgpool[k].mem);
     v->n_pool = s_imgpool_n;
     if (s_vram.dl_heap >= 0) {
@@ -251,17 +250,19 @@ static void vk_vram_collect(vk_vram_parts* v)
  * the place of ones no draw has bound for five seconds, instead of adding to the
  * total (rsx_draw_engine_tex_pressure; never one the scene uses). Still past
  * VK_VRAM_HIGH ten seconds later: another tenth. Below VK_VRAM_LOW: no limit
- * again. PS3RECOMP_VRAM_PRESSURE=1 turns it on (live; default off: the low-end
- * defaults and the menu's "Low-end PC" set it, vk_overlay.cpp).
+ * again. An allocation the driver refused counts as full, whatever its numbers say:
+ * other programs, or Windows' own limit for all memory, can be the reason. Texture
+ * blocks nothing is in any more go back to the driver then (vk_ts_trim).
+ * On for every card; PS3RECOMP_VRAM_PRESSURE=0 turns it off (live).
  * PS3RECOMP_VRAM_BUDGET_MB=<n> (tests): act as if the budget were n MB (the
  * driver's use, this budget). */
 #define VK_VRAM_HIGH 0.90
 #define VK_VRAM_LOW  0.70
 #define VK_VRAM_TEX_FLOOR (256ull << 20)
-static struct { volatile int on; long sim_mb; u64 last_ns; u64 limit; u32 steps; int read; } s_vpress;
+static struct { volatile int on; long sim_mb; u64 last_ns; u64 limit; u32 steps, refused; int read; } s_vpress;
 static int vk_vram_pressure_apply(const char* v)
 {
-    __atomic_store_n(&s_vpress.on, (v && v[0] == '1') ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_vpress.on, (v && v[0] == '0') ? 0 : 1, __ATOMIC_RELAXED);
     return 1;
 }
 static void vk_vram_pressure(u64 now)
@@ -286,8 +287,14 @@ static void vk_vram_pressure(u64 now)
     }
     if (s_vpress.sim_mb > 0) bud = (VkDeviceSize)s_vpress.sim_mb << 20;
     if (!bud) return;
-    const double r = (double)use / (double)bud;
+    const u32 refused = __atomic_load_n(&s_vram.short_of, __ATOMIC_RELAXED);
+    const double r = refused != s_vpress.refused ? 1.0 : (double)use / (double)bud;
+    s_vpress.refused = refused;
     unsigned n_tc = 0; unsigned long long tc = 0;
+    if (r > VK_VRAM_HIGH && s_vpress.limit) {         /* what the lower limit has emptied since */
+        const u32 back = vk_ts_trim();
+        if (back) fprintf(stderr, "[vram] %u empty texture blocks (%u MB) given back\n", back, back * (u32)(VK_TS_BLOCK >> 20));
+    }
     if (r > VK_VRAM_HIGH && (!s_vpress.limit || now - s_vpress.last_ns >= 10000000000ull)) {
         rsx_draw_engine_tex_stats(&n_tc, &tc);
         u64 lim = (s_vpress.limit && s_vpress.limit < tc ? s_vpress.limit : tc) / 10u * 9u;
@@ -299,12 +306,75 @@ static void vk_vram_pressure(u64 now)
                     "keeps at most %llu MB, dropping textures not used for a few seconds\n",
                    (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20), 100.0 * r,
                    tc >> 20, (unsigned long long)(lim >> 20));
+            if (use > bud && s_vpress.sim_mb <= 0)
+                ps3_problem("graphics memory", "over the budget: %llu MB in use of %llu MB",
+                            (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20));
         }
-    } else if (s_vpress.limit && r < VK_VRAM_LOW) {
+    } else if (s_vpress.limit && r < VK_VRAM_LOW && now - s_vpress.last_ns >= 30000000000ull) {
         s_vpress.limit = 0; s_vpress.last_ns = now;
         rsx_draw_engine_tex_pressure(0);
         fprintf(stderr, "[vram] %llu MB in use of a %llu MB budget (%.0f%%): no texture cache limit again\n",
                (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20), 100.0 * r);
+    }
+}
+
+
+/* ---- (preload) the budget of the textures kept in VRAM by content ---------
+ * The draw engine keeps the textures that leave its cache in VRAM, by content (PS3_TEX_RESIDENT,
+ * rsx_draw_engine.c), so a texture the game streams in again is not decoded and uploaded again. Their budget comes
+ * from the card's memory as the driver reports it (no timing, memory specs-not-gauge-runs): the largest device-local
+ * heap less 1536 MB (the screen targets ~0.45 GB at 1080p, postfx, the live texture cache ~0.3 GB, buffers and
+ * headroom for other programs); a card of 2 GB or less keeps a quarter of it. 8 GB card: 6.5 GB, 4 GB: 2.5 GB,
+ * 2 GB: 512 MB. PS3_TEX_RESIDENT_MB=<n> sets it. Once a second, with VK_EXT_memory_budget: past 85% of the
+ * driver's budget the kept textures give back what is over 80% (the oldest first, never one the scene uses: those
+ * are in the live cache); under 70% the budget grows back. */
+volatile u64 g_vk_city_tex_kb = 131072;     /* (city) pc_city_vk.inc: textures only the static city still has: a quarter of it, 1 GB at most */
+static void vk_vram_city(u64 cap) { const u64 q = cap >> 12; g_vk_city_tex_kb = q > 1048576u ? 1048576u : q; }
+static void vk_vram_resident(u64 now)
+{
+    static int init;
+    static u64 base, cap, last, wait;
+    static u32 seen;
+    if (__builtin_expect(!init, 0)) {
+        init = 1;
+        u32 card = vk_vram_device_local_mb();
+        { const char* fv = getenv("PS3_PC_SIZE_VRAM_MB"); if (fv && atoi(fv) > 0) card = (u32)atoi(fv); }   /* the small side's test */
+        long mb = card > 2048u ? (long)card - 1536 : card ? (long)card / 4 : 512;
+        VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(s_vk.phys, &pp);
+        if (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && mb > 512) mb = 512;   /* its heap is the PC's own RAM */
+        const char* e = getenv("PS3_TEX_RESIDENT_MB");
+        if (e && *e) mb = atol(e);
+        if (mb < 0) mb = 0;
+        base = cap = (u64)mb << 20;
+        rsx_draw_engine_tex_resident_cap(cap); vk_vram_city(cap);
+        fprintf(stderr, "[texres] budget %ld MB (card %u MB: the device-local heap less 1536 MB; PS3_TEX_RESIDENT_MB)\n",
+                mb, card);
+    }
+    if (now - last < 1000000000ull) return;
+    last = now;
+    VkDeviceSize use = 0, bud = 0;
+    if (!base || !vk_vram_budget(&use, &bud) || !bud) return;
+    unsigned n = 0; unsigned long long held = 0;
+    rsx_draw_engine_tex_resident_stats(&n, &held);
+    u64 want = cap;
+    const u32 refused = __atomic_load_n(&s_vram.short_of, __ATOMIC_RELAXED);
+    if (refused != seen) {                    /* the driver had no more, whatever its numbers say: half of them */
+        seen = refused; wait = now + 60000000000ull;
+        want = held / 2u;
+    } else if ((double)use > (double)bud * 0.85) {
+        const u64 over = use - (u64)((double)bud * 0.80);
+        want = held > over ? held - over : 0;
+    } else if ((double)use < (double)bud * 0.70 && cap < base && now >= wait) {
+        want = cap + (u64)((double)bud * 0.75) - use;
+        if (want > base) want = base;
+    }
+    if (want != cap) {
+        if (want < cap)
+            fprintf(stderr, "[texres] %llu MB in use of a %llu MB budget: kept textures down to %llu MB (held %llu MB)\n",
+                    (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(want >> 20),
+                    held >> 20);
+        cap = want;
+        rsx_draw_engine_tex_resident_cap(cap); vk_vram_city(cap);
     }
 }
 
@@ -318,6 +388,7 @@ static void vk_vram_frame(void)
     }
     if (!s_vk.device) return;
     const u64 now = ps3_ft_now();
+    vk_vram_resident(now);                    /* (preload) the kept textures' budget */
     if (now < s_vram.next_ns) return;
     const int first = s_vram.next_ns == 0;
     s_vram.next_ns = now + (u64)(s_vram.log_s > 0 ? s_vram.log_s : 1) * 1000000000ull;

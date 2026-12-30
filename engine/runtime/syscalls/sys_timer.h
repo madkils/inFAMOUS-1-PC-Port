@@ -31,6 +31,7 @@ extern "C" {
 /* The guest mftb/mftbu clock: one global monotonic counter, host time scaled
  * to the PS3 timebase. Called from every lifted mftb site (ppu_lifter.py). */
 uint64_t ppu_timebase_now(void);
+void     ppu_timebase_pin(uint64_t tb);       /* this thread reads tb from now on; 0 = the clock again */
 /* (deck) PS3_TB_FRAMESTEP_US: the frame-stepped benchmark clock (sys_timer.c) */
 int      ppu_timebase_framestep_arm(void);    /* 1 = armed (or already), 0 = the variable is unset */
 void     ppu_timebase_frame_tick(void);       /* a flip request: one step on */
@@ -76,6 +77,9 @@ extern sys_timer_info g_sys_timers[SYS_TIMER_MAX];
 int64_t sys_timer_usleep(ppu_context* ctx);
 /* (perf064) set by title code: called first by sys_timer_usleep; 1 = it slept for the guest */
 extern int (*volatile g_ps3_usleep_hook)(ppu_context* ctx, uint64_t usec);
+/* (native/main) PS3_IO_WAIT: libs/game/inf2_iowait.c */
+extern int (*volatile g_ps3_iowait_hook)(ppu_context* ctx, uint64_t usec);
+extern void (*volatile g_ps3_io_note)(int read_done);
 int64_t sys_timer_sleep(ppu_context* ctx);
 int64_t sys_time_get_current_time(ppu_context* ctx);
 int64_t sys_time_get_timezone(ppu_context* ctx);

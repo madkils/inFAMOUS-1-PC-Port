@@ -2,8 +2,8 @@
  * motor levels, and the per-port state the pad poll renews.
  *
  *   cc -std=gnu17 -I include -isystem /opt/homebrew/include \
- *      -isystem /opt/homebrew/include/SDL2 libs/input/tests/test_pad_rumble.c \
- *      -L /opt/homebrew/lib -lSDL2 -o /tmp/test_pad_rumble && /tmp/test_pad_rumble
+ *      libs/input/tests/test_pad_rumble.c \
+ *      -L /opt/homebrew/lib -lSDL3 -o /tmp/test_pad_rumble && /tmp/test_pad_rumble
  * (No controller is opened: the state is checked, nothing vibrates.)
  */
 #include "../cellPad.c"
@@ -15,6 +15,7 @@ int g_resv_store_active;
 uint32_t g_ww_lo, g_ww_hi;
 void ppu_resv_break_store(uint64_t ea) { (void)ea; }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
+void ps3_problem(const char* kind, const char* fmt, ...) { (void)kind; (void)fmt; }
 int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
 void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}

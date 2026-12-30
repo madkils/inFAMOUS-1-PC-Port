@@ -54,6 +54,7 @@ static struct {
     PFN_vkGetDeviceProcAddr gdpa;
     ffxContext ctx;
     unsigned rw, rh, dw, dh;
+    int sizes;                         /* made for a size that changes */
     unsigned n, nmsg;
     char version[64];
 } F;
@@ -160,6 +161,61 @@ static FfxApiResource ffx_res(const vk_dlss_image* im, uint32_t usage)
     return r;
 }
 
+static uint32_t g_max_w, g_max_h;      /* [drs] the largest render size that will come (0 = the input's) */
+extern "C" void vk_ffxup_set_max(uint32_t w, uint32_t h) { g_max_w = w; g_max_h = h; }
+
+/* What AMD lets an application change in the running upscaler (ffx_upscale.h, FfxApiConfigureUpscaleKey), under short names:
+ * velocity (1): 0 = bright pixels steadier; reactive (1): a factor on our mask; shading (1): more = quicker to believe that a surface has
+ * changed its colour, so less of a thin thing's old surroundings stays; added (0.333): how fast a history grows again where the mask or
+ * something uncovered took it away; disocclusion (-0.333). */
+static const struct { const char* name; uint64_t key; } kDial[] = {
+    { "velocity", FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR }, { "reactive", FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE },
+    { "shading", FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE }, { "added", FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME },
+    { "disocclusion", FFX_API_CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION } };
+#define DIALS (sizeof kDial / sizeof kDial[0])
+static struct { int set; float v; } s_dial[DIALS];
+static void ffx_dial(size_t i)
+{
+    if (!F.ctx || !F.configure) return;
+    ffxConfigureDescUpscaleKeyValue c;
+    memset(&c, 0, sizeof c);
+    c.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+    c.key = kDial[i].key;
+    c.ptr = s_dial[i].set ? &s_dial[i].v : NULL;            /* (no value: AMD's own) */
+    const ffxReturnCode_t r = F.configure(&F.ctx, &c.header);
+    if (r != FFX_API_RETURN_OK) FFX_LOG("AMD's library does not take \"%s\" (%u)\n", kDial[i].name, (unsigned)r);
+    else if (s_dial[i].set) FFX_LOG("%s = %g\n", kDial[i].name, (double)s_dial[i].v);
+}
+extern "C" int vk_ffxup_tune(const char* name, float v)
+{
+    for (size_t i = 0; i < DIALS; i++) {
+        if (strcmp(name, kDial[i].name)) continue;
+        const int set = v >= -9.0f;
+        if (set == s_dial[i].set && (!set || v == s_dial[i].v)) return 1;
+        s_dial[i].set = set; s_dial[i].v = v;
+        ffx_dial(i);
+        return 1;
+    }
+    return 0;
+}
+static void ffx_dials(void)                            /* a new context: what was asked for, once also from PS3RECOMP_FFX_TUNE */
+{
+    static int read;
+    if (!read) {
+        read = 1;
+        const char* e = getenv("PS3RECOMP_FFX_TUNE");
+        while (e && *e) {
+            char name[24]; float v; int used = 0;
+            if (sscanf(e, "%23[a-z]=%f%n", name, &v, &used) != 2) { FFX_LOG("PS3RECOMP_FFX_TUNE: <name>=<value>[,...], not \"%s\"\n", e); break; }
+            int known = 0;
+            for (size_t i = 0; i < DIALS; i++) if (!strcmp(name, kDial[i].name)) { known = 1; s_dial[i].set = 1; s_dial[i].v = v; }
+            if (!known) FFX_LOG("PS3RECOMP_FFX_TUNE: there is no \"%s\"\n", name);
+            e += used; if (*e == ',') e++;
+        }
+    }
+    for (size_t i = 0; i < DIALS; i++) if (s_dial[i].set) ffx_dial(i);
+}
+
 static void ffx_release(void)
 {
     if (F.ctx) { F.destroy(&F.ctx, NULL); F.ctx = NULL; }
@@ -175,8 +231,12 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color
         F.failed = 1; return 0;
     }
     static int linear = -1;
-    if (linear < 0) { const char* e = getenv("PS3RECOMP_FFX_LINEAR"); linear = e && *e == '1'; }
-    if (!F.ctx || F.rw != color->w || F.rh != color->h || F.dw != out->w || F.dh != out->h) {
+    static float metre = 1.0f;             /* PS3_UP_METER=<the game's units in a metre> (the title says it): FSR 3 keeps distances as metres in 16 bits */
+    if (linear < 0) { const char* e = getenv("PS3RECOMP_FFX_LINEAR"); linear = e && *e == '1';
+                      e = getenv("PS3_UP_METER"); const double u = e && *e ? atof(e) : 0.0; if (u > 0.0) metre = (float)(1.0 / u); }
+    const uint32_t mw = g_max_w > color->w ? g_max_w : color->w, mh = g_max_h > color->h ? g_max_h : color->h;
+    const int sizes = g_max_w != 0u;       /* the dynamic size is on: the picture's size changes without a new context */
+    if (!F.ctx || F.sizes != sizes || F.rw != mw || F.rh != mh || F.dw != out->w || F.dh != out->h) {
         ffx_release();
         VkDeviceContext dc = { F.dev, F.phys, F.gdpa };
         ffxCreateContextDescUpscaleVersion ver;
@@ -193,7 +253,8 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = &be.header;
         cd.flags = linear ? 0u : (uint32_t)FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;   /* LDR, depth not inverted, finite */
-        cd.maxRenderSize.width = color->w; cd.maxRenderSize.height = color->h;
+        if (sizes) cd.flags |= (uint32_t)FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+        cd.maxRenderSize.width = mw; cd.maxRenderSize.height = mh;
         cd.maxUpscaleSize.width = out->w; cd.maxUpscaleSize.height = out->h;
         cd.fpMessage = ffx_msg;
         const ffxReturnCode_t r = F.create(&F.ctx, &cd.header, NULL);
@@ -201,7 +262,7 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color
             FFX_LOG("context creation failed (%u): FSR 2.2 instead\n", (unsigned)r);
             F.ctx = NULL; F.failed = 1; return 0;
         }
-        F.rw = color->w; F.rh = color->h; F.dw = out->w; F.dh = out->h;
+        F.sizes = sizes; F.rw = mw; F.rh = mh; F.dw = out->w; F.dh = out->h;
         ffxQueryGetProviderVersion pv;
         memset(&pv, 0, sizeof pv);
         pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
@@ -210,6 +271,7 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color
         FFX_LOG("context %ux%u -> %ux%u, provider %s (id 0x%llX)%s\n", F.rw, F.rh, F.dw, F.dh,
                 F.version[0] ? F.version : "?", (unsigned long long)pv.versionId,
                 linear ? ", colour as linear (PS3RECOMP_FFX_LINEAR=1)" : "");
+        ffx_dials();
         reset = 1;
     }
     ffxDispatchDescUpscale d;
@@ -235,7 +297,7 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer cmd, const vk_dlss_image* color
     d.cameraNear = cam_near > 0.0f ? cam_near : 0.1f;
     d.cameraFar = cam_far > d.cameraNear ? cam_far : 10000.0f;
     d.cameraFovAngleVertical = fov_y > 0.0f ? fov_y : 1.0f;
-    d.viewSpaceToMetersFactor = 1.0f;
+    d.viewSpaceToMetersFactor = metre;
     d.flags = linear ? 0u : (uint32_t)FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
     const ffxReturnCode_t r = F.dispatch(&F.ctx, &d.header);
     if (r != FFX_API_RETURN_OK) {
@@ -536,7 +598,8 @@ extern "C" int vk_fg_prepare(VkCommandBuffer cmd, const vk_dlss_image* depth, co
                              float jx, float jy, int reset, float ms, float cam_near, float cam_far, float fov_y, const float pose[12])
 {
     if (!G.sc_ctx || G.failed || hudless->w != G.w || hudless->h != G.h) return 0;
-    if (!fg_context(depth->w, depth->h, ffxApiGetSurfaceFormatVK(hudless->format))) return 0;
+    /* [drs] made for the largest size that comes: a step of the dynamic size makes no new context */
+    if (!fg_context(g_max_w > depth->w ? g_max_w : depth->w, g_max_h > depth->h ? g_max_h : depth->h, ffxApiGetSurfaceFormatVK(hudless->format))) return 0;
     ffxDispatchDescFrameGenerationPrepareV2 d;
     memset(&d, 0, sizeof d);
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
@@ -608,6 +671,8 @@ extern "C" int vk_ffxup_evaluate(VkCommandBuffer c, const vk_dlss_image* a, cons
                                  float n, float fa, float fv)
 { (void)c; (void)a; (void)z; (void)m; (void)k; (void)o; (void)x; (void)y; (void)r; (void)f; (void)n; (void)fa; (void)fv; return 0; }
 extern "C" void vk_ffxup_shutdown(void) {}
+extern "C" void vk_ffxup_set_max(uint32_t w, uint32_t h) { (void)w; (void)h; }
+extern "C" int vk_ffxup_tune(const char* name, float v) { (void)name; (void)v; return 0; }
 uint32_t g_fg_async_family = 0xFFFFFFFFu;
 extern "C" int vk_fg_async(void) { return 0; }
 extern "C" int vk_fg_possible(void) { return 0; }

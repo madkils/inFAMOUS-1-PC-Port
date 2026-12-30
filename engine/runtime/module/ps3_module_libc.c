@@ -44,6 +44,14 @@ static int lc_abs(int v) { return abs(v); }
  * the engine's, so it runs when the game exits, the module still loaded */
 static int lc_atexit(void (*f)(void)) { return atexit(f); }
 
+/* A file the module writes (a log, on the game's main thread): 4 MB of buffer, so a line never waits for the disk. What is
+ * still in it goes out with the fflush(NULL) of the way out (host_exit.cpp). */
+static FILE* lc_fopen(const char* path, const char* mode)
+{
+    FILE* f = fopen(path, mode);
+    if (f && mode[0] != 'r') setvbuf(f, NULL, _IOFBF, 4u << 20);
+    return f;
+}
 static int lc_open(const char* path, int flags, int mode) { return _open(path, flags, mode); }
 /* the names whose function is the wrapper above, and the POSIX spellings (the UCRT's are _name;
  * its plain ones live in oldnames.lib, which nothing else here needs) */
@@ -57,6 +65,7 @@ static int lc_open(const char* path, int flags, int mode) { return _open(path, f
 #define abs lc_abs
 #define atexit lc_atexit
 #define open lc_open
+#define fopen lc_fopen
 #define fdopen _fdopen
 #define fileno _fileno
 #define getpid _getpid

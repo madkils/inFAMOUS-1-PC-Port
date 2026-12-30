@@ -206,6 +206,27 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
     return CELL_OK;
 }
 
+/* The older name of cellKbGetData, with the same block. inFAMOUS calls this one. Without a keyboard the block says "no keys":
+ * a call nobody answers comes back as 0 and leaves the caller its own stack to read a length from. */
+s32 cellKbRead(u32 port_no, CellKbData* data)
+{
+    unsigned long long ea = (unsigned int)(uintptr_t)data;
+    if (data) { vm_write32(ea + 0x00, 0); vm_write32(ea + 0x04, 0); vm_write32(ea + 0x08, 0); }
+    return cellKbGetData(port_no, data);
+}
+
+s32 cellKbSetLEDStatus(u32 port_no, u8 led)
+{
+    if (!s_kb_initialized)
+        return CELL_KB_ERROR_UNINITIALIZED;
+
+    if (port_no >= CELL_KB_MAX_KEYBOARDS)
+        return CELL_KB_ERROR_INVALID_PARAMETER;
+
+    s_kb_ports[port_no].led = led;                 /* what the game sees; the PC's own lamps stay as they are */
+    return CELL_OK;
+}
+
 /* Guest CellKbInfo layout (big-endian): +0x00 max_connect u32, +0x04
  * now_connect u32, +0x08 info u32, +0x0C status[] u8 PER KEYBOARD (bytes,
  * not u32s -- SDK/RPCS3 layout). */

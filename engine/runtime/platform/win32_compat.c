@@ -65,6 +65,9 @@
  * two above it belong to the C library's own threading, and SIGRTMIN is not a
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
+#  include <linux/futex.h>
+#  include <sys/syscall.h>
+#  include <unistd.h>
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
 #endif
 
@@ -535,8 +538,12 @@ static int thread_arm(ps3_obj* t)
  * every library loaded at start (the static TLS) out of the same mapping and refuses, with EINVAL, a stack that
  * cannot hold them: with the game module's and the Vulkan drivers' TLS that is over 1 MB, so every
  * CreateThread(.., 1u << 20, ..) and smaller failed (v0.6.0: the native job runner's pool threads were never
- * made and the game waited for its first jobs forever). The TLS of every loaded module is added to the size
- * asked for; a little too much is harmless (the pages are only touched when used). */
+ * made and the game waited for its first jobs forever). Its size is fixed when the program starts and holds the
+ * room kept for libraries that come later (glibc.rtld.optional_static_tls, 1 MB here), used or not. So it is
+ * measured, once, in a thread of its own: the sum of the loaded modules' blocks, which stood here before, is too
+ * little when the game module needs less than that room. A thread with 1 MB then had 100 KB, and the first deep
+ * job ended the program without a word (a fault with no stack left for its handler). A little too much is
+ * harmless (the pages are only touched when used). */
 #if defined(__linux__)
 static int tls_phdr_cb(struct dl_phdr_info* info, size_t size, void* sum)
 {
@@ -548,11 +555,38 @@ static int tls_phdr_cb(struct dl_phdr_info* info, size_t size, void* sum)
         }
     return 0;
 }
+static void* stack_probe(void* taken)
+{
+    pthread_attr_t a;
+    void* low = NULL;
+    size_t n = 0;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        if (pthread_attr_getstack(&a, &low, &n) == 0 && (char*)&a > (char*)low && (char*)&a < (char*)low + n)
+            *(size_t*)taken = (size_t)((char*)low + n - (char*)&a);
+        pthread_attr_destroy(&a);
+    }
+    return NULL;
+}
+static size_t s_stack_taken;
+static void stack_measure(void)
+{
+    pthread_attr_t a;
+    pthread_t t;
+    size_t taken = 0, sum = 0;
+    dl_iterate_phdr(tls_phdr_cb, &sum);
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, sum + ((size_t)32 << 20));      /* address space only */
+    if (pthread_create(&t, &a, stack_probe, &taken) == 0) pthread_join(t, NULL);
+    pthread_attr_destroy(&a);
+    /* + the guard page, which glibc takes from the size too, and what the kernel puts on the stack for a signal
+     * (the registers: up to 11 KB): the write tracker's faults come on every thread's own stack */
+    s_stack_taken = (taken > sum ? taken : sum) + 65536;
+}
 static size_t stack_tls_bytes(void)
 {
-    size_t n = 0;
-    dl_iterate_phdr(tls_phdr_cb, &n);
-    return n + 16384;   /* the thread descriptor and glibc's own surplus */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, stack_measure);
+    return s_stack_taken;
 }
 #else
 static size_t stack_tls_bytes(void) { return 0; }
@@ -1389,13 +1423,24 @@ BOOL CloseHandle(HANDLE h)
 
 /* ---------------------------------------------------------------------------
  * WaitOnAddress / WakeByAddress
+ *
+ * Linux: a wait on 4 bytes is a futex, which is the same thing under another name: the kernel compares and sleeps, a wake of one thread
+ * wakes one, by the address itself. The buckets below stay for the other sizes and systems (PS3_FUTEX=0: for all of them). Each bucket
+ * counts who waits in it, either way: a wake that nobody waits for then costs a look at two numbers, no lock and no call. The counting
+ * comes before the comparison here, the change of the value before the look there, both in one order for all threads (SEQ_CST): either
+ * the waiter sees the new value or the waker sees the waiter.
  * -----------------------------------------------------------------------*/
 #define PL_BUCKETS 64
-static struct { pthread_mutex_t m; pthread_cond_t c; } s_pl[PL_BUCKETS];
+static struct { pthread_mutex_t m; pthread_cond_t c; int waits, futexes; } __attribute__((aligned(128))) s_pl[PL_BUCKETS];
 static pthread_once_t s_pl_once = PTHREAD_ONCE_INIT;
+static int s_pl_futex;
 
 static void pl_init(void)
 {
+#if defined(__linux__)
+    const char* e = getenv("PS3_FUTEX");
+    s_pl_futex = !(e && *e == '0');
+#endif
     for (int i = 0; i < PL_BUCKETS; i++) {
         pthread_mutex_init(&s_pl[i].m, NULL);
         pthread_cond_init(&s_pl[i].c, NULL);
@@ -1426,8 +1471,21 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
     }
     pthread_once(&s_pl_once, pl_init);
     unsigned b = pl_bucket(address);
-    pthread_mutex_lock(&s_pl[b].m);
     BOOL ok = TRUE;
+#if defined(__linux__)
+    if (s_pl_futex && size == 4 && ((uintptr_t)address & 3u) == 0) {
+        uint32_t was; memcpy(&was, compare, 4);
+        struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };     /* from now on */
+        __atomic_add_fetch(&s_pl[b].futexes, 1, __ATOMIC_SEQ_CST);
+        const long rc = syscall(SYS_futex, address, FUTEX_WAIT_PRIVATE, was, ms == INFINITE ? NULL : &ts, NULL, 0);
+        if (rc == -1 && errno == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
+        __atomic_sub_fetch(&s_pl[b].futexes, 1, __ATOMIC_RELAXED);
+        if (!ok) SetLastError(ERROR_TIMEOUT);
+        return ok;
+    }
+#endif
+    __atomic_add_fetch(&s_pl[b].waits, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&s_pl[b].m);
     if (pl_equal(address, compare, size)) {
         int rc;
         if (ms == INFINITE) rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
@@ -1438,19 +1496,28 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
         if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
     }
     pthread_mutex_unlock(&s_pl[b].m);
+    __atomic_sub_fetch(&s_pl[b].waits, 1, __ATOMIC_RELAXED);
     if (!ok) SetLastError(ERROR_TIMEOUT);
     return ok;
 }
 
-void WakeByAddressAll(PVOID address)
+static void pl_wake(PVOID address, int most)
 {
     pthread_once(&s_pl_once, pl_init);
-    unsigned b = pl_bucket(address);
+    const unsigned b = pl_bucket(address);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__linux__)
+    if (__atomic_load_n(&s_pl[b].futexes, __ATOMIC_SEQ_CST)) syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, most, NULL, NULL, 0);
+#else
+    (void)most;
+#endif
+    if (!__atomic_load_n(&s_pl[b].waits, __ATOMIC_SEQ_CST)) return;
     pthread_mutex_lock(&s_pl[b].m);
-    pthread_cond_broadcast(&s_pl[b].c);
+    pthread_cond_broadcast(&s_pl[b].c);         /* all of them, for one, too: see the header */
     pthread_mutex_unlock(&s_pl[b].m);
 }
-void WakeByAddressSingle(PVOID address) { WakeByAddressAll(address); }   /* see the header */
+void WakeByAddressAll(PVOID address)    { pl_wake(address, 0x7FFFFFFF); }
+void WakeByAddressSingle(PVOID address) { pl_wake(address, 1); }
 
 /* ---------------------------------------------------------------------------
  * Virtual memory

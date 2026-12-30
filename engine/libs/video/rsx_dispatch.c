@@ -153,7 +153,10 @@ static void mark_class(rsx_dispatch* rsx, u32 method, u32 count, u8 klass)
  * blocks and CONTROL3), on any rsx_dispatch: the draw engine decodes the sixteen
  * units again only when it moved (PS3RECOMP_ENG_TEXGEN). Conservative by design:
  * a bump without a real change only costs a decode. */
-u32 g_rsx_dsp_tex_gen = 1;
+/* The two generation words have a cache line of their own: under the split the exec thread stores them at every event of
+ * the ring, and the switches the walker reads at every FIFO header (s_ed_on, s_clog_lo, s_burst_lean) lay in the same
+ * 28 bytes. */
+__attribute__((aligned(64))) u32 g_rsx_dsp_tex_gen = 1;
 /* (rsx5) Bumped whenever a write changes a vertex texture unit's register
  * (SET_VERTEX_TEXTURE_*, 0x0900..0x097F) or USER_CLIP_PLANE_CONTROL (0x1478):
  * the draw engine re-derives its vertex-texture mask and user-clip key only
@@ -289,6 +292,33 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
      * without pretending they do anything. */
     mark_class(rsx, M_VTX_CACHE_INVALIDATE, 1, RSX_DSP_CLASS_EXEC);
     mark_class(rsx, M_NV4097_NOP,           1, RSX_DSP_CLASS_EXEC);
+}
+
+/* (native/gfx stage B) A prepared transform program (ps3_pcr.h pcr_vprog, PCR_OP_VPROG): its 4 * ninst host-order
+ * words at instruction slot load, as the upload window would have put them word by word (vp_gen moves once if the
+ * program memory changed), the window's own registers as its 32-word bursts would leave them, and the load pointer
+ * past the program (the window's auto-increment). same: the caller knows these words are there already (no compare).
+ * 1 = the program memory changed. */
+int rsx_dispatch_vp_words(rsx_dispatch* rsx, u32 load, const u32* w, u32 ninst, int same)
+{
+    const u32 p0 = load * 4u, nw = 4u * ninst;
+    int changed = 0;
+    if (!same && p0 < RSX_DSP_VP_WORDS && nw) {
+        const u32 n = nw < RSX_DSP_VP_WORDS - p0 ? nw : RSX_DSP_VP_WORDS - p0;
+        if (memcmp(&rsx->vp[p0], w, 4u * (size_t)n) != 0) {
+            memcpy(&rsx->vp[p0], w, 4u * (size_t)n);
+            rsx->vp_gen++;
+            changed = 1;
+            if (rsx->dirty) dsp_dirty_range(rsx, RSX_DSP_BLK_VP0 + p0 / 16u, RSX_DSP_BLK_VP0 + (p0 + n - 1u) / 16u);
+        }
+    }
+    u32* win = &rsx->regs[M_VP_UPLOAD_INST >> 2];
+    const u32 tail = nw & 31u;
+    if (nw >= 32u) for (u32 j = tail; j < 32u; j++) win[j] = w[nw - tail - 32u + j];
+    for (u32 j = 0; j < tail; j++) win[j] = w[nw - tail + j];
+    rsx->regs[M_VP_UPLOAD_FROM_ID >> 2] = load + ninst;
+    if (rsx->dirty) { dsp_dirty_range(rsx, M_VP_UPLOAD_INST >> 6, (M_VP_UPLOAD_INST + 0x7Cu) >> 6); dsp_dirty(rsx, M_VP_UPLOAD_FROM_ID >> 6); }
+    return changed;
 }
 
 void rsx_dispatch_seed_registers(rsx_dispatch* rsx, const u32* regs, u32 count)
@@ -478,7 +508,7 @@ static void imm_flush_as_inline(rsx_dispatch* rsx)
  * inside a BEGIN_END pair that carried no vertex packet (first 12 pairs). */
 static u32 s_ed_flips, s_ed_n, s_ed_packets, s_ed_printed;
 static u32 s_ed_m[24], s_ed_a[24];
-static int s_ed_on = -1; static u32 s_ed_from;
+static __attribute__((aligned(64))) int s_ed_on = -1; static u32 s_ed_from;   /* (a line behind g_rsx_dsp_tex_gen's) */
 static void ed_init(void)
 {
     const char* e = getenv("RSX_EMPTY_DRAW_LOG"); s_ed_on = e ? 1 : 0; s_ed_from = e ? (u32)atoi(e) : 0;
@@ -761,6 +791,20 @@ static __attribute__((noinline)) void burst_const_run(rsx_dispatch* rsx, u32 m, 
             dsp_dirty_range(rsx, RSX_DSP_BLK_CONST0 + s0 / 4u,
                             RSX_DSP_BLK_CONST0 + (s1 < RSX_DSP_NUM_CONSTANTS ? s1 : RSX_DSP_NUM_CONSTANTS - 1u) / 4u);
     }
+}
+/* Whole constant rows of a native list, in host order (ps3_pcr.h PCR_OP_CONST): what their words through the upload window would
+ * leave, with the load id at the first of them. */
+void rsx_dispatch_const_rows(rsx_dispatch* rsx, u32 slot, u32 n, const u32* w)
+{
+    rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] = slot;
+    if (rsx->dirty) dsp_dirty(rsx, M_VP_UPLOAD_CONST_ID >> 6);
+    if (slot >= RSX_DSP_NUM_CONSTANTS || !n) return;
+    if (n > RSX_DSP_NUM_CONSTANTS - slot) n = RSX_DSP_NUM_CONSTANTS - slot;
+    if (memcmp(rsx->constants[slot], w, (size_t)n * 16u)) {
+        memcpy(rsx->constants[slot], w, (size_t)n * 16u);
+        rsx->const_gen++;
+    }
+    if (rsx->dirty) dsp_dirty_range(rsx, RSX_DSP_BLK_CONST0 + slot / 4u, RSX_DSP_BLK_CONST0 + (slot + n - 1u) / 4u);
 }
 /* A run of words in the transform-program upload window. */
 static __attribute__((noinline)) void burst_inst_run(rsx_dispatch* rsx, u32 m, const u32* be_words, u32 n)

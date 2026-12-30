@@ -536,14 +536,6 @@ static inline uint32_t interp_ls_w(const spu_context* c, uint32_t a)
     return (uint32_t)c->ls[a] << 24 | (uint32_t)c->ls[a + 1] << 16 | (uint32_t)c->ls[a + 2] << 8 | c->ls[a + 3];
 }
 
-static unsigned s_pch[65536]; static const char* s_pch_file;
-void spu_pchist_write(void)
-{
-    FILE* f = s_pch_file ? fopen(s_pch_file, "w") : 0; if (!f) return;
-    for (int i = 0; i < 65536; i++) if (s_pch[i]) fprintf(f, "%05X %u\n", i << 2, s_pch[i]);
-    fclose(f);
-}
-static unsigned* spu_pchist_open(const char* e) { s_pch_file = e; return s_pch; }
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
     ctx->pc = start_lsa & 0x3FFFC;
     ctx->status = SPU_STATUS_RUNNING;
@@ -709,10 +701,6 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             g_spu_interp_steps = steps;
             return 0xFFFFFFFFu;
         }
-        /* SPU_INTERP_PCHIST=<file>: steps per local-store address (job module 0x4000 up), written at exit; one replay thread */
-        { static unsigned* h; static int on = -1;
-          if (on < 0) { const char* e = getenv("SPU_INTERP_PCHIST"); on = e && *e; if (on) h = spu_pchist_open(e); }
-          if (on) h[(_tpc >> 2) & 0xFFFFu]++; }
         const int _st = spu_step(ctx);
         /* SPU_INTERP_REGTRACE=<file> (agent/native204): every interpreted instruction as "pc opcode rt-register" after
          * the step (the job replay on the interpreter: PS3_JOBREPLAY_INTERP=1), to derive a job's arithmetic. */

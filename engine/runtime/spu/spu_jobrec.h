@@ -54,8 +54,9 @@ int spu_jobrec_stop(struct spu_context* ctx);
 int spu_jobrec_no_lifted(const struct spu_context* ctx);
 /* spu_take_interrupt: an interrupt taken inside a recorded job (statistics). */
 void spu_jobrec_irq(struct spu_context* ctx, uint32_t pending);
-/* spu_run_with_halt: a halt / restart unwound past a recorded job's wrapper. */
-void spu_jobrec_unwound(struct spu_context* ctx);
+/* spu_run_with_halt unwound past an open job's wrapper: restarted = 1, the guest goes on from the driver (the job stays
+ * open and ends when it branches back to the job manager); 0, the SPU halted (the job is over without an end). */
+void spu_jobrec_unwound(struct spu_context* ctx, int restarted);
 
 /* ppu_run: with PS3_JOBREPLAY set, run the replays and return the process exit
  * code (0 = every replay passed); -1 = not in replay mode, boot the game. */
@@ -73,7 +74,7 @@ void     spu_stop_raw(struct spu_context* ctx);
 void*    spu_jobrec_mfc_engine(struct spu_context* ctx);   /* this context's mfc_engine */
 
 /* Natives of a job's main function (work/rewrites/spu, agent/native204; see spu_jobrec.c). In a replay: */
-void spu_native_dead_ls(uint32_t lo, uint32_t hi);        /* LS [lo,hi) is dead after the native: the replay does not compare it */
+void spu_native_dead_ls(uint32_t lo, uint32_t hi);        /* LS [lo,hi) is dead after the native: the replay does not compare these bytes */
 int  spu_native_replay_begin(struct spu_context* ctx);    /* replay: prime guest memory from the recording; 0 = not a replay */
 void spu_native_replay_end(struct spu_context* ctx, int ran);   /* ran: replace the recorded operations by checks of the native's results */
 int  spu_native_ea_ok(uint32_t ea, uint32_t size);            /* may a native read guest [ea, ea+size)? (a replay: only what the recording touched) */

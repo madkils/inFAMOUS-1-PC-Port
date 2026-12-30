@@ -1,1 +1,9 @@
-* -text
+# LF everywhere, CRLF only for batch files.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ttf binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.shape binary

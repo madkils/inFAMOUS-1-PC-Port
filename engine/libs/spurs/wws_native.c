@@ -26,7 +26,6 @@
  * 218's rig) is kept between two jobs of a worker exactly when the module would keep it: same EA, same
  * pages, the new size not larger. */
 #include "wws_native.h"
-#include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/spu/spu_context.h"
 #include "../../runtime/spu/spu_coherency.h"
 #include "../../runtime/spu/spu_jobrec.h"
@@ -34,7 +33,6 @@
 #include "../../runtime/platform/msvc_compat.h"   /* _aligned_malloc */
 #endif
 
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,38 +48,14 @@ extern void spu_register_function(uint32_t addr, void (*fn)(spu_context*));
 extern void (*g_spu_line_commit_hook)(uint32_t line);
 extern int  spu_overlay_match_sig(const uint8_t hdr[16]);
 extern void (*spu_find_function(int image_id, uint32_t addr))(spu_context*);
-#define WWS_PM_IMAGE (wws_pm()->pm_image)   /* the lifted policy module's image id (work/port/spu/spu_workloads.c) */
-static uint32_t s_k_exit_ls = 0x9F0u, s_k_poll_ls = 0x9F4u;   /* k_exit / k_poll: free kernel-area addresses (register) */
-#define K_EXIT_LS s_k_exit_ls
-#define K_POLL_LS s_k_poll_ls
 
-/* ---- which policy module: inFamous 2 (v1.04) or inFamous 1 (BCES00609) ---------------------- */
-static const wws_pm_layout s_layouts[] = {
-    { "inFamous 2", 0x008E5B00u, 0x2E80u, 0x3218u, 0x1AE8u, 0x1980u, 3,
-      { 0x1670, 0x2EB0, 0x16E0, 0x1738, 0x1740, 0x1760, 0x1A58, 0x1A78, 0x19F8 } },
-    { "inFamous 1", 0x0069CD80u, 0x2D80u, 0x3258u, 0x1B78u, 0x1A10u, 9,
-      { 0x1700, 0x2F30, 0x1770, 0x17C8, 0x17D0, 0x17F0, 0x1AE8, 0x1B08, 0x1A88 } },
+/* inFAMOUS 2's build of the policy module (work/port/spu/wwsjob_pm_at_008E5B00, image 3 of its spu_workloads.c) */
+wws_pm_layout g_wws_pm = {
+    0x008E5B00u, 0x2E80u, 3, 0x3218u, 0x1AE8u,
+    { 0x1670u, 0x2EB0u, 0x16E0u, 0x1738u, 0x1740u, 0x1760u, 0x1A58u, 0x1A78u, 0x19F8u }, 0, 0
 };
-static uint32_t be32_at(uint32_t ea)
-{
-    const uint8_t* p = vm_base + ea;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-const wws_pm_layout* wws_pm(void)
-{
-    static const wws_pm_layout* s_pm;
-    if (s_pm) return s_pm;
-    const wws_pm_layout* found = &s_layouts[0];
-    for (size_t i = 0; i < sizeof s_layouts / sizeof s_layouts[0]; i++) {
-        const wws_pm_layout* l = &s_layouts[i];
-        int ok = 1;   /* its API table (LS 0x1360) as this layout expects it, in the image in guest memory */
-        for (int k = 0; k < 9 && ok; k++) ok = be32_at(l->pm_ea + 0x1360 - 0xA00 + 4 * k) == l->api[k];
-        if (ok) { found = l; break; }
-    }
-    fprintf(stderr, "[wws] policy module: %s (EA 0x%X, job return LS 0x%X)\n", found->name, found->pm_ea, found->job_ret);
-    s_pm = found;
-    return s_pm;
-}
+void wws_pm_layout_set(const wws_pm_layout* l) { g_wws_pm = *l; }
+#define WWS_PM_IMAGE (g_wws_pm.image)
 
 /* ---- local store, big-endian ------------------------------------------------------------- */
 static inline uint32_t L32(const spu_context* c, uint32_t a)
@@ -122,18 +96,76 @@ enum {
 
 /* ---- page masks: 256 pages, page p = bit (7 - p%8) of byte p/8 ----------------------------- */
 typedef struct { uint8_t b[32]; } pgmask;
+/* (jw1, 2026-12-01) PS3_WWS_PGMASK_LEAN (default 1; 0 = the byte loops below, as before): the page masks a whole word
+ * at a time. pg_range set its bits one page at a time (up to 256 iterations: a buffer set's pages), and the other three
+ * walked 32 bytes with ctx->ls reloaded at every byte (a uint8_t store may alias it): ~60 % of wws_native_run's time,
+ * ~1.2 us of every lifted job (agent jw1's profile). The lean forms write / test the same bytes: pg_range fills the bytes
+ * the page range covers whole with 0xFF and the partial first / last byte with the same MSB-first bits; pg_or / pg_clr /
+ * pg_overlap do the same OR / AND-NOT / test on four 8-byte words of the same 32 bytes. Read once. */
+static int s_pgmask_lean = -1;
+static __attribute__((noinline, cold)) int pgmask_lean_init(void)
+{
+    const char* e = getenv("PS3_WWS_PGMASK_LEAN");
+    const int on = e && e[0] == '1'; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+    fprintf(stderr, "[wws] the runner's page masks word-wise (PS3_WWS_PGMASK_LEAN): %s\n", on ? "on" : "off");
+    __atomic_store_n(&s_pgmask_lean, on, __ATOMIC_RELAXED);
+    return on;
+}
+static inline int pgmask_lean(void)
+{
+    const int v = __atomic_load_n(&s_pgmask_lean, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : pgmask_lean_init();
+}
 static void pg_range(pgmask* m, uint32_t first, uint32_t n)
 {
     memset(m, 0, sizeof *m);
+    if (pgmask_lean()) {
+        const uint32_t hi = first + n < 256u ? first + n : 256u;   /* pages [first, hi); first + n cannot wrap (both < 2^16) */
+        if (first >= hi) return;
+        const uint32_t b0 = first >> 3, b1 = (hi - 1u) >> 3;
+        const uint8_t fm = (uint8_t)(0xFFu >> (first & 7)), lm = (uint8_t)(0xFFu << (7 - ((hi - 1u) & 7)));
+        if (b0 == b1) { m->b[b0] = (uint8_t)(fm & lm); return; }
+        m->b[b0] = fm;
+        if (b1 > b0 + 1) memset(&m->b[b0 + 1], 0xFF, b1 - b0 - 1);
+        m->b[b1] = lm;
+        return;
+    }
     for (uint32_t p = first; p < first + n && p < 256; p++) m->b[p >> 3] |= (uint8_t)(0x80u >> (p & 7));
 }
 static int pg_overlap(const spu_context* c, uint32_t at, const pgmask* m)
 {
+    if (pgmask_lean()) {
+        uint64_t a[4], b[4];
+        memcpy(a, c->ls + at, 32); memcpy(b, m->b, 32);
+        return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0;
+    }
     for (int i = 0; i < 32; i++) if (c->ls[at + i] & m->b[i]) return 1;
     return 0;
 }
-static void pg_or(spu_context* c, uint32_t at, const pgmask* m) { for (int i = 0; i < 32; i++) c->ls[at + i] |= m->b[i]; }
-static void pg_clr(spu_context* c, uint32_t at, const pgmask* m) { for (int i = 0; i < 32; i++) c->ls[at + i] &= (uint8_t)~m->b[i]; }
+static void pg_or(spu_context* c, uint32_t at, const pgmask* m)
+{
+    if (pgmask_lean()) {
+        uint8_t* p = c->ls + at;
+        uint64_t a[4], b[4];
+        memcpy(a, p, 32); memcpy(b, m->b, 32);
+        a[0] |= b[0]; a[1] |= b[1]; a[2] |= b[2]; a[3] |= b[3];
+        memcpy(p, a, 32);
+        return;
+    }
+    for (int i = 0; i < 32; i++) c->ls[at + i] |= m->b[i];
+}
+static void pg_clr(spu_context* c, uint32_t at, const pgmask* m)
+{
+    if (pgmask_lean()) {
+        uint8_t* p = c->ls + at;
+        uint64_t a[4], b[4];
+        memcpy(a, p, 32); memcpy(b, m->b, 32);
+        a[0] &= ~b[0]; a[1] &= ~b[1]; a[2] &= ~b[2]; a[3] &= ~b[3];
+        memcpy(p, a, 32);
+        return;
+    }
+    for (int i = 0; i < 32; i++) c->ls[at + i] &= (uint8_t)~m->b[i];
+}
 
 /* ---- the worker ---------------------------------------------------------------------------- */
 typedef struct cached_buf {   /* a shareable buffer the previous job of this worker left in its local store */
@@ -143,23 +175,16 @@ typedef struct cached_buf {   /* a shareable buffer the previous job of this wor
 struct wws_worker {
     spu_context* ctx;
     spu_context* vctx;         /* PS3_NATIVE_JOBS_VERIFY: the lifted policy module stages the same job here */
+    uint8_t* vfirst;           /* and what it staged right before: main memory another thread writes meanwhile is no difference */
     uint32_t spu_num;
     uint32_t pm_loaded;
     uint32_t job_count;        /* LS_JOBCNT */
     cached_buf cache[16];      /* by buffer set */
 };
 
-static volatile uint64_t s_jobs, s_reuse, s_loads, s_verified, s_verify_bad, s_lifted_api;
-/* PS3_NATIVE_JOBS1_STATS (wws_runner_inf1.c): where a job's time goes: staging, the job (with its API calls), the lifted API calls */
-static int s_tm = -1;
-static volatile uint64_t s_t_stage, s_t_job, s_t_api, s_t_end;
-static uint64_t tm_now(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); return (uint64_t)c.QuadPart; }
-void wws_native_time_stats(uint64_t* stage, uint64_t* job, uint64_t* api, uint64_t* end, uint64_t* napi)
-{ LARGE_INTEGER f; QueryPerformanceFrequency(&f); const double k = 1e9 / (double)f.QuadPart;
-  *stage = (uint64_t)(s_t_stage * k); *job = (uint64_t)(s_t_job * k); *api = (uint64_t)(s_t_api * k); *end = (uint64_t)(s_t_end * k); *napi = s_lifted_api; }
-
+static volatile uint64_t s_jobs, s_reuse, s_loads, s_verified, s_verify_bad, s_verify_moved;
 static int s_verify = -1;
-void wws_native_verify_stats(uint64_t* verified, uint64_t* bad) { *verified = s_verified; *bad = s_verify_bad; }
+void wws_native_verify_stats(uint64_t* verified, uint64_t* bad, uint64_t* moved) { *verified = s_verified; *bad = s_verify_bad; *moved = s_verify_moved; }
 void wws_native_stats(uint64_t* jobs, uint64_t* code_reuse, uint64_t* code_loads)
 {
     if (jobs) *jobs = s_jobs;
@@ -184,7 +209,21 @@ wws_worker* wws_worker_create(uint32_t spu_num)
     return w;
 }
 void wws_worker_set_spu_num(wws_worker* w, uint32_t spu_num) { w->spu_num = spu_num; }
+uint32_t wws_worker_spu_num(const wws_worker* w) { return w->spu_num; }
 struct spu_context* wws_worker_ctx(wws_worker* w) { return w->ctx; }
+void wws_worker_park(wws_worker* w)
+{
+    if (w && spu_coh_registered(w->ctx)) spu_coh_unregister(w->ctx);   /* no job runs on it: no live reservation */
+}
+
+/* Its last job stopped half-way: the next one finds the local store as on a new worker (tags, kept buffers, no reservation). */
+void wws_worker_reset(wws_worker* w)
+{
+    if (!w) return;
+    wws_worker_park(w);
+    w->pm_loaded = 0;
+    memset(w->cache, 0, sizeof w->cache);
+}
 
 /* What the policy module's start (0x2B60) leaves in the local store that a job can see. */
 static void pm_template(wws_worker* w)
@@ -203,39 +242,74 @@ static void pm_template(wws_worker* w)
 }
 
 /* ---- DMA through the context's MFC (the engine's own semantics: lists, overlay notes) ---- */
-static void dma(spu_context* c, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t tag, uint32_t cmd)
+/* (dm1, 2026-11-25) PS3_WWS_DMA_LEAN (default 1; 0 = every channel access through spu_wrch / spu_rdch, as before):
+ * the staging DMAs' channel accesses the way the lifted code makes them (spu_helpers.h spu_wrch_inl / spu_rdch_inl,
+ * under the same conditions: the inline stores published by spu_wrch, the fast channels on, the recorder off) --
+ * the parameter channels as context-field stores, MFC_Cmd through spu_wrch_cmd_fast, MFC_WrTagUpdate through
+ * spu_wrch_tagupd_fast, MFC_RdTagStat as the context field -- instead of six out-of-line spu_wrch calls (the u128
+ * through memory, its gates and channel switch) a DMA: 85 % of all spu_wrch calls on the street (~14 k a frame).
+ * Each form does what spu_wrch does for that channel under those conditions. */
+extern void spu_wrch_cmd_fast(spu_context* ctx, uint32_t cmd);
+extern void spu_wrch_tagupd_fast(spu_context* ctx, uint32_t v);
+static int s_wws_dma_lean = -1;
+static __attribute__((noinline, cold)) int wws_dma_lean_init(void)
 {
-    WR(c, MFC_LSA, lsa);
-    WR(c, MFC_EAH, 0);
-    WR(c, MFC_EAL, ea);
-    WR(c, MFC_Size, size);
-    WR(c, MFC_TagID, tag);
+    const char* e = getenv("PS3_WWS_DMA_LEAN");
+    const int on = e && e[0] == '1'; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+    fprintf(stderr, "[wws] the staging DMAs' channel accesses inline (PS3_WWS_DMA_LEAN): %s\n", on ? "on" : "off");
+    __atomic_store_n(&s_wws_dma_lean, on, __ATOMIC_RELAXED);
+    return on;
+}
+static inline int wws_dma_lean(void)
+{
+    const int v = __atomic_load_n(&s_wws_dma_lean, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : wws_dma_lean_init();
+}
+/* a parameter channel (LSA, EAH, EAL, Size, TagID, WrTagMask) */
+static inline __attribute__((always_inline)) void WRP(spu_context* c, uint32_t ch, uint32_t v)
+{
+    if (wws_dma_lean() && __builtin_expect(g_spu_wrch_inline > 0 && !g_spu_jobrec_mode, 1)) {
+        switch (ch) {
+        case MFC_LSA:       c->mfc_lsa = v; return;
+        case MFC_EAH:       c->mfc_eah = v; return;
+        case MFC_EAL:       c->mfc_eal = v; return;
+        case MFC_Size:      c->mfc_size = v; return;
+        case MFC_TagID:     c->mfc_tag = v & 0x1F; return;
+        case MFC_WrTagMask: c->mfc_tag_mask = v; return;
+        default: break;
+        }
+    }
+    WR(c, ch, v);
+}
+static inline __attribute__((always_inline)) void WRC(spu_context* c, uint32_t cmd)
+{
+    if (wws_dma_lean() && __builtin_expect(g_spu_fastch > 0 && !g_spu_jobrec_mode, 1)) { spu_wrch_cmd_fast(c, cmd); return; }
     WR(c, MFC_Cmd, cmd);
 }
-static void dma_wait_all(spu_context* c)
+static void dma(spu_context* c, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t tag, uint32_t cmd)
 {
-    WR(c, MFC_WrTagMask, 0xFFFFFFFFu);
-    WR(c, MFC_WrTagUpdate, 2);
-    (void)spu_rdch(c, MFC_RdTagStat);
+    WRP(c, MFC_LSA, lsa);
+    WRP(c, MFC_EAH, 0);
+    WRP(c, MFC_EAL, ea);
+    WRP(c, MFC_Size, size);
+    WRP(c, MFC_TagID, tag);
+    WRC(c, cmd);
 }
-
-/* A DMA list element with the stall-and-notify flag parks the list until the SPU acknowledges it; under the
- * policy module its interrupt handler does (inFamous 1's buffer lists have such elements). The runner has no
- * interrupts: it acknowledges every parked list at once, so the list completes as if nobody had waited. */
-static void ack_list_stalls(spu_context* c)
+static void dma_wait(spu_context* c, uint32_t tag_mask)
 {
-    for (int guard = 0; c->list_stall_mask && guard < 64; guard++) {
-        (void)spu_rdch(c, MFC_RdListStallStat);         /* read (and clear) the notify mask */
-        for (uint32_t t = 0; t < 32; t++)
-            if (c->list_stall_mask & (1u << t)) WR(c, MFC_WrListStallAck, t);
-    }
-    spu_ev_ack(c, 2u);                                   /* the stall-and-notify event */
-    c->sn_defer = 0;
+    WRP(c, MFC_WrTagMask, tag_mask);
+    if (wws_dma_lean() && __builtin_expect(g_spu_fastch > 0 && !g_spu_jobrec_mode, 1)) spu_wrch_tagupd_fast(c, 2);
+    else WR(c, MFC_WrTagUpdate, 2);
+    if (wws_dma_lean() && __builtin_expect(g_spu_rdch_inline > 0 && !g_spu_jobrec_mode, 1)) (void)c->mfc_tag_status;
+    else (void)spu_rdch(c, MFC_RdTagStat);
 }
+static void dma_wait_all(spu_context* c) { dma_wait(c, 0xFFFFFFFFu); }
 
 /* ---- the command list (0x1AE8 and its handlers), for ONE job in load slot `L` -------------- */
 typedef struct stage_state {
     uint32_t L, prev, code_lsa, params, set_ptr, done;
+    uint32_t code_key;           /* the set << 5 | buffer that RunJob names: the job's code. Its set differs by title and
+                                  * module (inFAMOUS 2: 0; inFAMOUS: 0, 2 or 3, and set 0 is then the job's data) */
     const char* why;
 } stage_state;
 
@@ -258,6 +332,47 @@ static int cmd_reserve(wws_worker* w, stage_state* st, uint32_t F, uint32_t D)
     WSPLAT(c, LS_NEXTBUF, next + nb);
     WSPLAT(c, LS_FREEBUFS, freeb - nb);
     return 1;
+}
+
+/* PS3_NATIVE_JOBS_VERIFY: where the job's buffers came from, to name the memory behind a difference */
+static SPU_THREAD_LOCAL struct { uint32_t lsa, bytes, d, list; } t_loads[32];
+static SPU_THREAD_LOCAL uint32_t t_loads_n;
+static uint32_t be32p(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+static uint32_t came_from(const spu_context* c, uint32_t at)        /* main memory behind a local store address; 0: not from a load */
+{
+    for (uint32_t i = 0; i < t_loads_n; i++) {
+        uint32_t lsa = t_loads[i].lsa;
+        if (!t_loads[i].list) { if (at >= lsa && at < lsa + t_loads[i].bytes) return (t_loads[i].d & ~15u) + (at - lsa); continue; }
+        for (uint32_t e = 0; e + 8 <= t_loads[i].bytes; e += 8) {
+            const uint32_t n = be32p(vm_base + (t_loads[i].d & ~15u) + e) & 0x7FFFu, ea = be32p(vm_base + (t_loads[i].d & ~15u) + e + 4);
+            lsa += (ea - lsa) & 15u;
+            if (at >= lsa && at < lsa + n) return ea + (at - lsa);
+            lsa = (lsa + n + 15u) & ~15u;
+        }
+    }
+    (void)c;
+    return 0;
+}
+/* the DMAs of a buffer's load: a list (fetched to the end of the buffer's pages, then gathered) or 16 KB pieces */
+static void load_buffer(spu_context* c, uint32_t F, uint32_t D, uint32_t page, uint32_t ppb, uint32_t tag)
+{
+    const uint32_t lsa = page << 10, bytes = ((F >> 18) & 0x3FFF) << 4;
+    if (s_verify > 0 && t_loads_n < 32) { t_loads[t_loads_n].lsa = lsa; t_loads[t_loads_n].bytes = bytes; t_loads[t_loads_n].d = D; t_loads[t_loads_n++].list = F & 0x4000u; }
+    if (F & 0x4000u) {
+        const uint32_t lls = ((page + ppb) << 10) - bytes - ((D & 7) << 4);
+        dma(c, lls, D & ~15u, bytes, tag, 0x40);
+        WRP(c, MFC_LSA, lsa);
+        WRP(c, MFC_EAL, lls);
+        WRC(c, 0x45);                                  /* GETLB (size and tag as above) */
+        return;
+    }
+    uint32_t left = bytes, at = lsa, ea = D & ~15u;
+    for (;;) {                                         /* 16 KB pieces, as the module issues them */
+        const uint32_t n = left < 16384u ? left : 16384u;
+        dma(c, at, ea, n, tag, 0x40);
+        at += n; ea += n; left -= n;
+        if (n < 16384u) break;
+    }
 }
 
 /* 0x1C28 kUseBuffer (the paths this game's descriptors use: load / list load / no load, shareable) */
@@ -283,29 +398,17 @@ static int cmd_use(wws_worker* w, stage_state* st, uint32_t F, uint32_t D)
         cached_buf* cb = &w->cache[set];
         const int share = (F & 0x2000u) != 0;
         if (share && !(F & 0x4000u) && cb->valid && cb->ea == (D & ~15u) && cb->first_page == first &&
-            cb->ppb == ppb && size16 <= cb->size16 && p == 0) {
+            cb->ppb == ppb && size16 <= cb->size16 && p == 0 &&
+            /* the job's code never changes. Any other shared buffer is the game's data (218's rig): a worker
+             * now keeps one module's store for minutes (PS3_NATIVE_JOBS_LSCACHE), and level streaming may have put another
+             * rig at the same address, so the bytes decide */
+            ((F & 0x1FFu) == st->code_key || memcmp(c->ls + lsa, vm_base + (D & ~15u), (size_t)cb->size16 << 4) == 0)) {
             __atomic_add_fetch(&s_reuse, 1, __ATOMIC_RELAXED);   /* the module's shareable reuse: no load */
             e_size16 = cb->size16;
         } else {
             cb->valid = 0;
-            if (F & 0x4000u) {                         /* a DMA list: fetch the list, then gather */
-                const uint32_t list_bytes = size16 << 4;
-                const uint32_t lls = ((page + ppb) << 10) - list_bytes - ((D & 7) << 4);
-                dma(c, lls, D & ~15u, list_bytes, tag, 0x40);
-                WR(c, MFC_LSA, lsa);
-                WR(c, MFC_EAL, lls);
-                WR(c, MFC_Cmd, 0x45);                  /* GETLB (size and tag as above) */
-                ack_list_stalls(c);
-            } else {
-                uint32_t left = size16 << 4, at = lsa, ea = D & ~15u;
-                for (;;) {                             /* 16 KB pieces, as the module issues them */
-                    const uint32_t n = left < 16384u ? left : 16384u;
-                    dma(c, at, ea, n, tag, 0x40);
-                    at += n; ea += n; left -= n;
-                    if (n < 16384u) break;
-                }
-                if (set == 0) __atomic_add_fetch(&s_loads, 1, __ATOMIC_RELAXED);
-            }
+            load_buffer(c, F, D, page, ppb, tag);
+            if ((F & 0x1FFu) == st->code_key && !(F & 0x4000u)) __atomic_add_fetch(&s_loads, 1, __ATOMIC_RELAXED);
             if (share && !(F & 0x4000u)) {
                 cb->ea = D & ~15u; cb->size16 = size16; cb->first_page = first; cb->ppb = ppb; cb->valid = (p == 0);
             }
@@ -379,6 +482,11 @@ static int cmd_run(wws_worker* w, stage_state* st, uint32_t F, uint32_t next_ptr
 static int stage_commands(wws_worker* w, stage_state* st, uint32_t len)
 {
     spu_context* c = w->ctx;
+    st->code_key = 0xFFFFFFFFu;
+    for (uint32_t ptr = LS_CMDS; ptr + 8 <= LS_CMDS + len; ptr += 8) {
+        const uint32_t F = L32(c, ptr);
+        if (((F >> 9) & 7) == 5) { st->code_key = F & 0x1FFu; break; }
+    }
     for (uint32_t ptr = LS_CMDS; ptr + 8 <= LS_CMDS + len; ptr += 8) {
         const uint32_t F = L32(c, ptr), D = L32(c, ptr + 4);
         if (!F) continue;
@@ -403,27 +511,25 @@ static int stage_commands(wws_worker* w, stage_state* st, uint32_t len)
 }
 
 /* ---- PS3_NATIVE_JOBS_VERIFY: the policy module's own command executor as the reference ------------ */
+static SPU_THREAD_LOCAL uint32_t t_verify_pc;   /* the module's function to run */
 static void pm_exec_driver(spu_context* c)
 {
-    void (*fn)(spu_context*) = spu_find_function(WWS_PM_IMAGE, wws_pm()->exec_cmds);
+    void (*fn)(spu_context*) = spu_find_function(WWS_PM_IMAGE, t_verify_pc);
     c->gpr[0] = U(0x3FF00u);
-    c->pc = wws_pm()->exec_cmds;
+    c->pc = t_verify_pc;
     c->host_depth++;
     fn(c);
     spu_drain_call(c, 0x3FF00u);
     c->host_depth--;
     c->tramp_fn = 0;
 }
-static void verify_stage(wws_worker* w, const stage_state* st, const wws_job* j)
+/* compare what the job can see: its pages, the buffer tables, the job context words. NULL = equal */
+/* code_set: the set of the code buffer, which may be a reused one that its jobs wrote in; -1 = compare it too */
+/* first: the same staged a moment earlier, or NULL. A byte of a job page that is another one there was being written: counted in *moved */
+static const char* verify_compare(const wws_worker* w, int code_set, uint32_t* at, const uint8_t* first, uint32_t* moved)
 {
-    spu_context* v = w->vctx;
-    spu_context* c = w->ctx;
-    if (!spu_find_function(WWS_PM_IMAGE, wws_pm()->exec_cmds)) { s_verify = 0; return; }
-    v->gpr[3] = U(st->prev); v->gpr[4] = U(st->L); v->gpr[5] = U(LS_CMDS);
-    v->gpr[1] = U(LS_STACK_TOP);
-    v->image_id = WWS_PM_IMAGE; v->policy_mode = 1; v->event_mask = 0; v->int_enable = 0;
-    const int halted = spu_run_with_halt(pm_exec_driver, v);
-    /* compare what the job can see: its pages, the buffer tables, the job context words */
+    const spu_context* v = w->vctx;
+    const spu_context* c = w->ctx;
     static const struct { uint32_t lo, hi; const char* what; } R[] = {
         { 0x4000, LS_CANARY, "job pages" }, { LS_SETS, LS_SETS + 64, "buffer sets" },
         { LS_BUFS, LS_BUFS + 256, "buffers" }, { LS_MAP, LS_MAP + 32, "buffer map" },
@@ -431,41 +537,104 @@ static void verify_stage(wws_worker* w, const stage_state* st, const wws_job* j)
         { LS_PG_RES, LS_PG_RES + 32, "reserved pages" }, { LS_REC, LS_REC + 32, "record" },
         { LS_CODE, LS_CODE + 4, "code address" }, { LS_PARAMS, LS_PARAMS + 4, "parameter pointer" },
     };
-    const char* bad = halted || v->gpr[3]._u32[0] != 1 ? "the policy module did not finish the commands" : NULL;
-    uint32_t at = 0;
-    for (size_t i = 0; i < sizeof R / sizeof R[0] && !bad; i++)
+    for (size_t i = 0; i < sizeof R / sizeof R[0]; i++)
         for (uint32_t a = R[i].lo; a < R[i].hi; a++) {
-            if (a >= 0x4000 && w->cache[0].valid && (a >> 10) >= w->cache[0].first_page &&
-                (a >> 10) < w->cache[0].first_page + w->cache[0].ppb) continue;   /* a reused code buffer */
-            if (c->ls[a] != v->ls[a]) { bad = R[i].what; at = a; break; }
+            if (code_set >= 0 && a >= 0x4000 && w->cache[code_set].valid && (a >> 10) >= w->cache[code_set].first_page &&
+                (a >> 10) < w->cache[code_set].first_page + w->cache[code_set].ppb) continue;   /* a reused code buffer */
+            if (c->ls[a] == v->ls[a]) continue;
+            if (first && !i && first[a] != v->ls[a]) { ++*moved; continue; }
+            *at = a;
+            return R[i].what;
         }
+    return NULL;
+}
+static int verify_run(spu_context* v, const stage_state* st)
+{
+    v->gpr[3] = U(st->prev); v->gpr[4] = U(st->L); v->gpr[5] = U(LS_CMDS);
+    v->gpr[1] = U(LS_STACK_TOP);
+    v->image_id = WWS_PM_IMAGE; v->policy_mode = 1; v->event_mask = 0; v->int_enable = 0;
+    t_verify_pc = g_wws_pm.executor;
+    return spu_run_with_halt(pm_exec_driver, v) || v->gpr[3]._u32[0] != 1;
+}
+/* before the C version stages: the policy module does, from the same state, and its result is kept */
+static void verify_before(wws_worker* w, const stage_state* st)
+{
+    if (!spu_find_function(WWS_PM_IMAGE, g_wws_pm.executor)) { s_verify = 0; return; }
+    if (!w->vfirst && !(w->vfirst = (uint8_t*)malloc(SPU_LS_SIZE))) { s_verify = 0; return; }
+    memcpy(w->vctx->ls, w->ctx->ls, SPU_LS_SIZE);
+    verify_run(w->vctx, st);
+    memcpy(w->vfirst, w->vctx->ls, SPU_LS_SIZE);
+    memcpy(w->vctx->ls, w->ctx->ls, SPU_LS_SIZE);
+}
+static void verify_stage(wws_worker* w, const stage_state* st, const wws_job* j)
+{
+    spu_context* v = w->vctx;
+    spu_context* c = w->ctx;
+    uint32_t at = 0, moved = 0;
+    const char* bad = verify_run(v, st) ? "the policy module did not finish the commands" : verify_compare(w, (int)(st->code_key >> 5), &at, w->vfirst, &moved);
     __atomic_add_fetch(&s_verified, 1, __ATOMIC_RELAXED);
+    if (moved) __atomic_add_fetch(&s_verify_moved, 1, __ATOMIC_RELAXED);
     if (bad) {
         const uint64_t n = __atomic_add_fetch(&s_verify_bad, 1, __ATOMIC_RELAXED);
         if (n <= 20)
             fprintf(stderr, "[wws] VERIFY: job %08X:%u #%u desc %08X: %s differ at LS 0x%05X (native %02X, policy module %02X)\n",
                     j->ctrl_ea, j->slot, j->index, j->desc_ea, bad, at, c->ls[at], v->ls[at]);
+        const uint32_t ea = n <= 20 && at >= 0x4000u && at < LS_CANARY ? came_from(c, at) : 0;
+        if (ea) {                                       /* is somebody writing there? */
+            const uint32_t line = ea & ~15u;
+            uint8_t was[16]; uint32_t changes = 0;
+            memcpy(was, vm_base + line, 16);
+            fprintf(stderr, "[wws] VERIFY:   from main memory %08X; the 16 bytes round it, native / before / after / now:", ea);
+            for (int q = 0; q < 4; q++) {
+                const uint8_t* const b = q == 0 ? c->ls + (at - (ea & 15u)) : q == 1 ? w->vfirst + (at - (ea & 15u)) : q == 2 ? v->ls + (at - (ea & 15u)) : was;
+                fputs(q ? " / " : " ", stderr);
+                for (int k = 0; k < 16; k++) fprintf(stderr, "%02X", b[k]);
+            }
+            for (uint32_t k = 0; k < 200000u; k++) if (memcmp(was, vm_base + line, 16)) { changes++; memcpy(was, vm_base + line, 16); }
+            fprintf(stderr, "; written %u times while looking 200,000 times\n", changes);
+        }
+    }
+}
+
+/* The same for a call of the module's API that changes the tables (ExecuteCommands, FreeLogicalBuffer(s)): `_in` takes
+ * the state before the C version runs, `_out` runs the module's own function on it and compares. */
+static int verify_api_in(wws_worker* w, int k)
+{
+    if (s_verify != 1 || !w || !w->vctx || !spu_find_function(WWS_PM_IMAGE, g_wws_pm.api[k])) return 0;
+    memcpy(w->vctx->ls, w->ctx->ls, SPU_LS_SIZE);
+    for (int r = 1; r < 128; r++) w->vctx->gpr[r] = w->ctx->gpr[r];
+    return 1;
+}
+static void verify_api_out(wws_worker* w, int k)
+{
+    spu_context* v = w->vctx;
+    v->image_id = WWS_PM_IMAGE; v->policy_mode = 1; v->event_mask = 0; v->int_enable = 0;
+    t_verify_pc = g_wws_pm.api[k];
+    pm_exec_driver(v);
+    uint32_t at = 0;
+    const char* bad = v->gpr[1]._u32[0] != w->ctx->gpr[1]._u32[0] ? "stack pointers" : verify_compare(w, -1, &at, NULL, NULL);
+    __atomic_add_fetch(&s_verified, 1, __ATOMIC_RELAXED);
+    if (bad) {
+        const uint64_t n = __atomic_add_fetch(&s_verify_bad, 1, __ATOMIC_RELAXED);
+        if (n <= 20)
+            fprintf(stderr, "[wws] VERIFY: job module %d, API call +0x%X: %s differ at LS 0x%05X (native %02X, policy module %02X)\n",
+                    w->ctx->resident_ovl, 0x30 + 4 * k, bad, at, w->ctx->ls[at], v->ls[at]);
     }
 }
 
 /* ---- run one job --------------------------------------------------------------------------- */
-/* A job may return from inside a host call it never came back from (inFamous 1's 209: its plugins switch stacks), where the
- * drain waits for another pc and would run job_return_stop for ever: that return unwinds to the driver's frame. */
-static SPU_THREAD_LOCAL jmp_buf t_ret_env;
-static SPU_THREAD_LOCAL int t_ret_armed;
+static SPU_THREAD_LOCAL wws_worker* t_job_worker;   /* the worker whose job runs on this thread now */
+void spu_halt(spu_context* ctx);                    /* runtime/spu/spu_channels.c */
+static SPU_THREAD_LOCAL const char* t_api_why;      /* why its own command could not be done (api_fatal) */
+/* the dependency cells the job in slot L has named */
+static void deps_out(spu_context* c, uint32_t L, wws_result* out)
+{
+    const uint32_t r = LS_REC + L * 32, n = L32(c, r + 12);
+    out->n_deps = n > 4 ? 4 : n;
+    for (uint32_t k = 0; k < out->n_deps; k++) out->dep_ea[k] = L32(c, r + 16 + 4 * k);
+}
 static void job_driver(spu_context* c)
 {
-    const uint32_t depth0 = c->host_depth;
-    const int image0 = c->image_id;
-    if (SPU_SETJMP(t_ret_env) != 0) {
-        if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_unwound(c);   /* the jump passed over the recorder's wrapper too */
-        c->host_depth = depth0; c->image_id = image0;
-        c->irq_frame = 0; c->drain_ret_pc = 0; c->tramp_fn = 0;
-        c->pc = WWS_JOB_RET_LS;
-        t_ret_armed = 0;
-        return;
-    }
-    t_ret_armed = 1;
     const uint32_t entry = c->gpr[5]._u32[0];
     c->gpr[0] = U(WWS_JOB_RET_LS);
     c->int_enable = 1;
@@ -473,15 +642,12 @@ static void job_driver(spu_context* c)
     c->host_depth++;
     spu_indirect_branch(c);
     spu_drain_call(c, WWS_JOB_RET_LS);
-    t_ret_armed = 0;
     c->host_depth--;
     c->tramp_fn = 0;
 }
 
-static SPU_THREAD_LOCAL uint64_t t_run0, t_end0;
 void wws_native_run(wws_worker* w, const wws_job* j, wws_result* out)
 {
-    if (s_tm > 0) t_run0 = tm_now();
     spu_context* c = w->ctx;
     memset(out, 0, sizeof *out);
     if (!w->pm_loaded) pm_template(w);
@@ -491,7 +657,6 @@ void wws_native_run(wws_worker* w, const wws_job* j, wws_result* out)
     /* the kernel words and the claim (0x2FB8): record, fresh rows for the load slot */
     WQ(c, 0x1C0, 0, j->spurs_ea, w->spu_num, 0x1F);
     WQ(c, 0x1D0, 0, WWS_PM_EA, 0, j->wid);
-    WQ(c, 0x1E0, K_EXIT_LS, K_POLL_LS, 0, 0);   /* the kernel's exit / poll entries (inF1 jobs poll: PM 0x35A0) */
     WQ(c, LS_JOBCTX, w->spu_num, 0x1F, 0, j->spurs_ea);
     WQ(c, LS_WID, j->wid, 0, WWS_PM_EA, 0);
     WQ(c, LS_CTRL, j->ctrl_ea, 0, WWS_PM_EA, 0);
@@ -531,7 +696,8 @@ void wws_native_run(wws_worker* w, const wws_job* j, wws_result* out)
             w->vctx = (spu_context*)_aligned_malloc(sizeof(spu_context), 64);
             spu_context_init(w->vctx, c->spu_id + 0x100);
         }
-        memcpy(w->vctx->ls, c->ls, SPU_LS_SIZE);
+        verify_before(w, &st);
+        t_loads_n = 0;
     }
     if (!stage_commands(w, &st, len)) { out->why = st.why; return; }
     WSPLAT(c, LS_SETPTR, st.set_ptr);
@@ -561,24 +727,21 @@ void wws_native_run(wws_worker* w, const wws_job* j, wws_result* out)
     out->module = c->resident_ovl;
     if (c->resident_ovl < 200) { out->why = "the job code is no known job module"; return; }
     /* the registers the job reads (and the ones the module leaves there for it) */
-    c->gpr[1]._u32[0] = LS_STACK_TOP; c->gpr[1]._u32[1] = wws_pm()->sp_word1; c->gpr[1]._u32[2] = 0; c->gpr[1]._u32[3] = 0;
+    c->gpr[1]._u32[0] = LS_STACK_TOP; c->gpr[1]._u32[1] = 0x1980; c->gpr[1]._u32[2] = 0; c->gpr[1]._u32[3] = 0;
     c->gpr[2]._u32[0] = 0x00010405u; c->gpr[2]._u32[1] = 0x08090C0Du; c->gpr[2]._u32[2] = 0x00010405u; c->gpr[2]._u32[3] = 0x08090C0Du;
     for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = LS_JOBCTX;
     for (int k = 0; k < 4; k++) c->gpr[4]._u32[k] = L32(c, LS_R4 + 4 * k);
     c->gpr[5] = U(entry);
     c->stop_code = 0;
     c->status = SPU_STATUS_RUNNING;
-    if (__builtin_expect(s_tm < 0, 0)) s_tm = getenv("PS3_NATIVE_JOBS1_STATS") ? 1 : 0;
-    const uint64_t tq0 = s_tm ? tm_now() : 0;
-    if (s_tm) __atomic_add_fetch(&s_t_stage, tq0 - t_run0, __ATOMIC_RELAXED);
+    t_job_worker = w;
     const int halted = spu_run_with_halt(job_driver, c);
-    const uint64_t tq1 = s_tm ? tm_now() : 0;
-    if (s_tm) __atomic_add_fetch(&s_t_job, tq1 - tq0, __ATOMIC_RELAXED);
+    t_job_worker = NULL;
     if (halted || (c->pc & SPU_LS_MASK) != WWS_JOB_RET_LS) {
-        static SPU_THREAD_LOCAL char why[160];
-        snprintf(why, sizeof why, "the job did not return (halted %d, pc 0x%05X, image %d, stop 0x%X, r0 0x%X)", halted,
-                 (unsigned)(c->pc & SPU_LS_MASK), c->image_id, (unsigned)c->stop_code, c->gpr[0]._u32[0]);
-        out->why = why; return;
+        out->why = t_api_why ? t_api_why : "the job did not return";
+        t_api_why = NULL;
+        deps_out(c, L, out);                           /* the cells it had named by then: others wait for them */
+        return;
     }
     dma_wait_all(c);                                   /* the job's own PUTs */
     /* the job is done (0x3230): unreserve what is still reserved, retire its buffers (0x32E8) */
@@ -599,14 +762,9 @@ void wws_native_run(wws_worker* w, const wws_job* j, wws_result* out)
         for (int k = 0; k < 4; k++) W32(c, LS_TAGS + 4 * k, L32(c, LS_TAGS + 4 * k) & ~SHL(1, tag));
     }
     WSPLAT(c, LS_STORESLOT, 0xFFFFFFFFu);
-    {
-        const uint32_t r = LS_REC + L * 32, n = L32(c, r + 12);
-        out->n_deps = n > 4 ? 4 : n;
-        for (uint32_t k = 0; k < out->n_deps; k++) out->dep_ea[k] = L32(c, r + 16 + 4 * k);
-    }
+    deps_out(c, L, out);
     __atomic_add_fetch(&s_jobs, 1, __ATOMIC_RELAXED);
     out->ok = 1;
-    if (tq1) __atomic_add_fetch(&s_t_end, tm_now() - tq1, __ATOMIC_RELAXED);
 }
 
 /* the local-store address of set `set`'s buffer after the last run (load slot 0, the only one the runner uses) */
@@ -634,6 +792,20 @@ void wws_line_update(uint32_t ea, void (*fn)(uint8_t* line, void* arg), void* ar
     spu_lockline_unlock_mask(m);
     if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
 }
+int wws_line_try(uint32_t ea, int (*fn)(uint8_t* line, void* arg), void* arg)
+{
+    const uint32_t line = ea & ~127u;
+    const uint64_t m = spu_lockline_mask_ea(line);
+    spu_lockline_lock_mask(m);
+    const int changed = fn(vm_base + line, arg);
+    if (changed) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        spu_coh_notify_write(line);
+    }
+    spu_lockline_unlock_mask(m);
+    if (changed && g_spu_line_commit_hook) g_spu_line_commit_hook(line);
+    return changed;
+}
 typedef struct { uint32_t off, old; } cell_arg;
 static void cell_dec_fn(uint8_t* line, void* a)
 {
@@ -653,9 +825,9 @@ uint32_t wws_cell_dec(uint32_t cell)
 
 /* ---- the job-manager API the job calls (LS 0x1360.. table), in C on the same tables ---------- */
 void spu_jobrec_api_note(spu_context* ctx, uint32_t api_pc, int exit);   /* spu_jobrec.c: PS3_JOBREPLAY_API=native */
-void spu_jobrec_api_loose(spu_context* ctx, int on);
-#define API_IN(c, pc)  do { if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_note((c), (pc), 0); } while (0)
-#define API_OUT(c, pc) do { if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_note((c), (pc), 1); } while (0)
+int  spu_jobrec_api_lifted(spu_context* ctx, uint32_t api_pc);           /* ...: 1 = the module's own function answered */
+#define API_IN(c, k)  do { if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_note((c), g_wws_pm.api[k], 0); } while (0)
+#define API_OUT(c, k) do { if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_note((c), g_wws_pm.api[k], 1); } while (0)
 static inline void api_ret(spu_context* c)
 {
     c->pc = c->gpr[0]._u32[0];
@@ -706,17 +878,17 @@ static void get_buffer_info(spu_context* c, uint32_t set, uint32_t buf, uint32_t
 static void api_get_buffer(spu_context* c)
 {
     uint32_t r[4];
-    API_IN(c, wws_pm()->api[1]);
+    API_IN(c, WWS_API_BUFFER);
     get_buffer_info(c, c->gpr[4]._u32[0], c->gpr[5]._u32[0], c->gpr[6]._u32[0], r);
     for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = r[k];
-    API_OUT(c, wws_pm()->api[1]);
+    API_OUT(c, WWS_API_BUFFER);
     api_ret(c);
 }
 
 /* +0x38 (0x16E0) GetBufferInfos(r3 -> n quads {set, buf, allocate}, r4 n): each quad replaced by the answer */
 static void api_get_buffers(spu_context* c)
 {
-    API_IN(c, wws_pm()->api[2]);
+    API_IN(c, WWS_API_BUFFERS);
     uint32_t at = c->gpr[3]._u32[0], n = c->gpr[4]._u32[0];
     do {
         uint32_t r[4];
@@ -725,7 +897,7 @@ static void api_get_buffers(spu_context* c)
         for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = r[k];
         at += 16;
     } while (--n);
-    API_OUT(c, wws_pm()->api[2]);
+    API_OUT(c, WWS_API_BUFFERS);
     api_ret(c);
 }
 
@@ -733,20 +905,20 @@ static void api_get_buffers(spu_context* c)
 static void api_alloc_tag(spu_context* c)
 {
     uint32_t lanes[4];
-    API_IN(c, wws_pm()->api[3]);
+    API_IN(c, WWS_API_ALLOCTAG);
     tag_alloc(c, lanes);
     for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = lanes[k];
-    API_OUT(c, wws_pm()->api[3]);
+    API_OUT(c, WWS_API_ALLOCTAG);
     api_ret(c);
 }
 
 /* +0x40 (0x1740) FreeTag(r3) */
 static void api_free_tag(spu_context* c)
 {
-    API_IN(c, wws_pm()->api[4]);
+    API_IN(c, WWS_API_FREETAG);
     for (int k = 0; k < 4; k++)
         W32(c, LS_TAGS + 4 * k, L32(c, LS_TAGS + 4 * k) & ~SHL(1, c->gpr[3]._u32[k]));
-    API_OUT(c, wws_pm()->api[4]);
+    API_OUT(c, WWS_API_FREETAG);
     api_ret(c);
 }
 
@@ -754,158 +926,173 @@ static void api_free_tag(spu_context* c)
  * the record's end-of-buffers index is set as the module sets it; r3 = the load state (none). */
 static void api_load_next_job(spu_context* c)
 {
-    API_IN(c, wws_pm()->api[5]);
+    API_IN(c, WWS_API_LOADNEXT);
     WSPLAT(c, LS_JOBSTATE, 2);
     const uint32_t r = LS_REC + L32(c, LS_RUNSLOT) * 32;
     W16(c, r + 4, L32(c, LS_NEXTBUF) & 0xFFFF);
     for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = L32(c, LS_LOADSTATE + 4 * k);
-    API_OUT(c, wws_pm()->api[5]);
+    API_OUT(c, WWS_API_LOADNEXT);
     api_ret(c);
 }
 
-/* +0x30 (0x1670) ExecuteCommands, +0x48/+0x4C (0x1A58 / 0x1A78) FreeLogicalBuffer(s), +0x50 audit:
- * no job of this game calls them (work/native/TRACK_B1.md). */
-static void api_unused(spu_context* c)
+/* A running job's own commands. inFAMOUS 2's jobs never call these three (work/native/TRACK_B1.md); in inFAMOUS the jobs
+ * 202 (ExecuteCommands and FreeLogicalBuffer) and 209 (ExecuteCommands) do, to load data they only learn of while they
+ * run. Read from inFAMOUS's module: executor 0x1B78, use 0x1CB8, free 0x2EE0 + 0x2E78. */
+/* It cannot be done: the job ends here (wws_native_run says why, the dispatcher leaves it out). Only a replay has nobody to go back to. */
+static __attribute__((noinline, noreturn, cold)) void api_fatal(spu_context* c, const char* what)
 {
-    fprintf(stderr, "[wws] FATAL: job module %d called the job-manager API at LS 0x%05X, which the native runner "
-            "does not implement (set PS3_NATIVE_JOBS=0)\n", c->resident_ovl, c->pc & SPU_LS_MASK);
-    fflush(stderr);
-    abort();
-}
-
-/* The API calls no inFamous 2 job makes (+0x30 ExecuteCommands, +0x48/+0x4C FreeLogicalBuffer(s), +0x50):
- * inFamous 1's job 202 runs its own buffer commands and frees buffers in the middle of its run. The tables are in
- * the policy module's own format, so its lifted code runs them on this context. Its internal functions are
- * registered under this image too (wws_native_api_register), so it runs as under the policy module itself. */
-static void api_lifted(spu_context* c)
-{
-    const uint32_t pc = c->pc & SPU_LS_MASK;
-    /* spu_find_function scans the whole registry: ~35 000 calls a second in a crowd showed up as ~3% of the pool
-     * threads (2026-12-05). A per-thread cache of the policy module's range, dropped when the registry changes
-     * (g_spu_reg_gen: a replacement, e.g. the job replay's API wrappers, or a late registration). */
-    void (*fn)(spu_context*);
-    {
-        extern volatile uint32_t g_spu_reg_gen;
-        static SPU_THREAD_LOCAL void (*t_fn[0x3000 / 4])(spu_context*);
-        static SPU_THREAD_LOCAL uint32_t t_gen;
-        const uint32_t gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
-        if (gen != t_gen) { memset(t_fn, 0, sizeof t_fn); t_gen = gen; }
-        const uint32_t k = (pc - 0xA00u) / 4u;
-        if (pc >= 0xA00u && k < 0x3000u / 4u) {
-            fn = t_fn[k];
-            if (!fn) fn = t_fn[k] = spu_find_function(WWS_PM_IMAGE, pc);
-        } else fn = spu_find_function(WWS_PM_IMAGE, pc);
+    if (t_job_worker && t_job_worker->ctx == c && !g_spu_jobrec_mode) {
+        t_api_why = what;
+        c->status = SPU_STATUS_STOPPED_BY_HALT;
+        spu_halt(c);
+        t_api_why = NULL;
     }
-    if (!fn) api_unused(c);
-    API_IN(c, pc);
-    const uint32_t ret = c->gpr[0]._u32[0];
-    /* the runner's state: no next job being loaded (a replay starts from the pipelined module's local store),
-     * no interrupts (the events the call raises itself, tag update and list stall-and-notify, are dropped) */
-    uint8_t loadstate[16];
-    memcpy(loadstate, c->ls + LS_LOADSTATE, 16);
-    WQ(c, LS_LOADSTATE, 0, 0xFFFFFFFFu, 0, 0);
-    const uint32_t ev_mask = c->event_mask, ev_before = spu_ev_get(c) & 3u;
-    c->event_mask = 0;
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_loose(c, 1);
-    const uint32_t drain_ret = c->drain_ret_pc;          /* a nested drain clears it: the job's own return needs it */
-    const uint64_t ta0 = s_tm > 0 ? tm_now() : 0;
-    fn(c);
-    if (c->tramp_fn) spu_drain_call(c, ret);           /* a transfer it left pending: finish it here */
-    if (ta0) __atomic_add_fetch(&s_t_api, tm_now() - ta0, __ATOMIC_RELAXED);
-    ack_list_stalls(c);
-    c->drain_ret_pc = drain_ret;
-    { static int s_tr = -1; if (s_tr < 0) s_tr = getenv("WWS_API_TRACE") != NULL;
-      if (s_tr) fprintf(stderr, "[wws-api] pc=0x%X ret=0x%X depth=%u drain_ret=0x%X tramp=%p now pc=0x%X\n", pc, ret, c->host_depth, drain_ret, (void*)c->tramp_fn, c->pc); }
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) spu_jobrec_api_loose(c, 0);
-    spu_ev_ack(c, 3u & ~ev_before);
-    c->event_mask = ev_mask;
-    memcpy(c->ls + LS_LOADSTATE, loadstate, 16);
-    __atomic_add_fetch(&s_lifted_api, 1, __ATOMIC_RELAXED);
-    API_OUT(c, pc);
-    c->pc = ret;
-    if (c->host_depth == 0) c->tramp_fn = spu_indirect_branch;
-}
-
-/* The job's return to the policy module (its bisl + 4): the end of the job, whatever depth the job returns from.
- * (A nested drain in the job, e.g. around interpreted code, clears drain_ret_pc, so the drain's own stop at that
- * pc is not always seen; the policy module's code after it is never the runner's.) */
-static void job_return_stop(spu_context* c)
-{
-    { static int s_tr = -1; if (s_tr < 0) s_tr = getenv("WWS_API_TRACE") != NULL;
-      if (s_tr) fprintf(stderr, "[wws-api] job return: depth=%u drain_ret=0x%X\n", c->host_depth, c->drain_ret_pc); }
-    const uint32_t want = c->drain_ret_pc;             /* the drain that runs this function: the pc it waits for */
-    c->pc = WWS_JOB_RET_LS;
-    c->tramp_fn = 0;
-    if (want && want != WWS_JOB_RET_LS && t_ret_armed) { t_ret_armed = 0; SPU_LONGJMP(t_ret_env, 1); }
-}
-
-/* The SPURS kernel's entries the policy module calls through LS 0x1E0 (word 0 = exit to the kernel, PM 0x3588;
- * word 1 = cellSpursModulePollStatus, PM 0x35A0, which the "should the job yield" API asks, rate-limited by the
- * decrementer; inFamous 1's job modules call it, inFamous 2's never did). No kernel here: the poll answers this
- * workload's own id (= go on: nothing else wants this SPU); an exit cannot happen in a job and is fatal. */
-static void k_poll(spu_context* c)
-{
-    c->gpr[3] = U(spu_ls_read32(c, 0x1DC));
-    api_ret(c);
-}
-static void k_exit(spu_context* c)
-{
-    fprintf(stderr, "[wws] FATAL: the policy module exited to the SPURS kernel inside a native job (lr 0x%X)\n", c->gpr[0]._u32[0]);
+    fprintf(stderr, "[wws] FATAL: job module %d, ExecuteCommands: %s (set PS3_NATIVE_JOBS=0)\n", c->resident_ovl, what);
     fflush(stderr);
     abort();
 }
-
-static void (*s_pm_fn[0x3000 / 4])(spu_context*);
-static void pm_trace(spu_context* c)
+/* the pages [page, page + n) hold something else now: no kept buffer may be reused from them */
+static void cache_drop(wws_worker* w, uint32_t page, uint32_t n)
 {
-    const uint32_t pc = c->pc & SPU_LS_MASK;
-    fprintf(stderr, "[wws-api] PM code 0x%X entered: r0=0x%X r1=0x%X depth=%u\n", pc, c->gpr[0]._u32[0], c->gpr[1]._u32[0], c->host_depth);
-    s_pm_fn[(pc - 0xA00) / 4](c);
+    if (w)
+        for (uint32_t k = 0; k < 16; k++) {
+            cached_buf* o = &w->cache[k];
+            if (o->valid && o->first_page < page + n && page < o->first_page + o->ppb) o->valid = 0;
+        }
 }
+/* kUseBuffer in the slot of the running job. There is no job before it to share a buffer with (the C version runs one
+ * job at a time), so it always loads. Of the set's free buffers whose pages nothing uses it takes the one with the
+ * highest score, the first of equals: 0x20000000 when its pages were never shareable, 0x10000000 and the age 0xFF for
+ * all. The load has DMA tag 2 (staging: 1). */
+static int exec_use(wws_worker* w, stage_state* st, uint32_t F, uint32_t D)
+{
+    spu_context* c = w->ctx;
+    const uint32_t set = (F >> 5) & 15, lb = F & 31;
+    if (F & 0x10000u) { st->why = "UseBuffer: the 'already placed' form"; return 0; }
+    const uint32_t S = L32(c, LS_SETS + st->L * 64 + set * 4);
+    if (!S) { st->why = "UseBuffer: set not reserved"; return 0; }
+    const uint32_t first = S >> 24, ppb = (S >> 16) & 0xFF, nb = (S >> 8) & 0x7F, fbi = S & 0xFF;
+    uint32_t best = 0, p = 0;
+    for (uint32_t j = 0; j < nb; j++) {
+        if (!(L32(c, LS_BUFS + (fbi + j) * 8) & 0x80000000u)) continue;
+        pgmask m; pg_range(&m, first + ppb * j, ppb);
+        if (pg_overlap(c, LS_PG_USED, &m)) continue;
+        const uint32_t score = (pg_overlap(c, LS_PG_SHARE, &m) ? 0u : 0x20000000u) | 0x100000FFu;
+        if (score > best) { best = score; p = j; }
+    }
+    if (!best) { st->why = "UseBuffer: no free buffer"; return 0; }
+    const uint32_t page = first + ppb * p, ent = LS_BUFS + (fbi + p) * 8;
+    cache_drop(w, page, ppb);
+    if (F & 0x8000u) load_buffer(c, F, D, page, ppb, 2);
+    W32(c, ent, 0x08000000u | ((F & 0x3000u) << 17) | (((F >> 18) & 0x3FFF) << 8) | (L32(c, LS_JOBCNT) & 0xFF));
+    W32(c, ent + 4, (D & ~15u) | (L32(c, ent + 4) & 15));
+    c->ls[LS_MAP + fbi + lb] = (uint8_t)p;
+    pgmask m; pg_range(&m, page, ppb);
+    pg_or(c, LS_PG_USED, &m);
+    if (F & 0x3000u) {
+        pg_or(c, LS_PG_SHARE, &m);
+        const uint32_t r = LS_REC + st->L * 32;
+        W32(c, r + 4, L32(c, r + 4) | 0xFFFFu);
+    } else {
+        pg_clr(c, LS_PG_SHARE, &m);
+    }
+    return 1;
+}
+/* +0x30 ExecuteCommands(r3 = the list in local store, on the job's stack): until a command 0, 6 or 7. The module runs
+ * the list again until everything had room, because the jobs before and after this one may hold the pages; here nothing
+ * else holds any, so what does not fit now never will. */
+static void api_exec(spu_context* c)
+{
+    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_api_lifted(c, g_wws_pm.api[WWS_API_EXEC])) return;
+    wws_worker* w = t_job_worker, none;
+    if (!w || w->ctx != c) {                           /* the replay of a job recorded under the runner */
+        memset(&none, 0, sizeof none);
+        none.ctx = c;
+        w = &none;
+    }
+    const int v = verify_api_in(w, WWS_API_EXEC);
+    stage_state st; memset(&st, 0, sizeof st);
+    st.L = L32(c, LS_RUNSLOT);
+    uint32_t ptr = c->gpr[3]._u32[0] & SPU_LS_MASK & ~7u;
+    for (int n = 0;; n++, ptr += 8) {
+        if (n == 1024 || ptr + 8 > SPU_LS_SIZE) api_fatal(c, "the command list has no end");
+        const uint32_t F = L32(c, ptr), D = L32(c, ptr + 4);
+        if (!F) continue;
+        const uint32_t cmd = (F >> 9) & 7;
+        if (cmd == 0 || cmd >= 6) break;
+        int ok = 0;
+        switch (cmd) {
+        case 1: ok = cmd_reserve(w, &st, F, D); break;
+        case 2: ok = exec_use(w, &st, F, D); break;
+        case 3: ok = cmd_unreserve(w, &st, F, D); break;
+        case 4: ok = cmd_depdec(w, &st, F, D); break;
+        default: st.why = "RunJob inside a job"; break;
+        }
+        if (!ok) api_fatal(c, st.why);
+        W32(c, ptr, 0); W32(c, ptr + 4, 0);
+    }
+    dma_wait(c, 1u << 2);
+    if (v) verify_api_out(w, WWS_API_EXEC);
+    c->gpr[3] = U(0xFFFFFFFFu);                        /* its last tag-status compare */
+    api_ret(c);
+}
+
+/* +0x48 FreeLogicalBuffer(r4 set, r5 buffer), +0x4C FreeLogicalBuffers(r3 -> n u16 {set, buffer}, r4 n): the buffer's
+ * entry is cleared (neither free nor in use), its DMA tag and its pages are given back */
+static void free_buffer(spu_context* c, uint32_t set, uint32_t buf)
+{
+    const uint32_t slot = L32(c, LS_RUNSLOT);
+    const uint32_t S = L32(c, (LS_SETS + slot * 64 + set * 4) & SPU_LS_MASK);
+    const uint32_t first = S >> 24, ppb = (S >> 16) & 0xFF, fbi = S & 0xFF;
+    const uint32_t p = c->ls[(LS_MAP + fbi + buf) & SPU_LS_MASK];
+    const uint32_t ent = (LS_BUFS + (fbi + p) * 8) & SPU_LS_MASK, e0 = L32(c, ent), tag = (e0 >> 22) & 31;
+    if (tag) dma_wait(c, SHL(1, tag));
+    W32(c, ent, 0); W32(c, ent + 4, 0);
+    if (tag && !(e0 & 0x40000000u))
+        for (int k = 0; k < 4; k++) W32(c, LS_TAGS + 4 * k, L32(c, LS_TAGS + 4 * k) & ~SHL(1, tag));
+    const uint32_t page = (first + ppb * p) & 0xFFFF;
+    pgmask m; pg_range(&m, page, ppb);
+    pg_clr(c, LS_PG_USED, &m);
+    cache_drop(t_job_worker, page, ppb);
+}
+static void api_free_buffer(spu_context* c)
+{
+    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_api_lifted(c, g_wws_pm.api[WWS_API_FREEBUF])) return;
+    const int v = verify_api_in(t_job_worker, WWS_API_FREEBUF);
+    free_buffer(c, c->gpr[4]._u32[0], c->gpr[5]._u32[0]);
+    if (v) verify_api_out(t_job_worker, WWS_API_FREEBUF);
+    for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = 0xFFFFFFFFu;
+    api_ret(c);
+}
+static void api_free_buffers(spu_context* c)
+{
+    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_api_lifted(c, g_wws_pm.api[WWS_API_FREEBUFS])) return;
+    const int v = verify_api_in(t_job_worker, WWS_API_FREEBUFS);
+    uint32_t at = c->gpr[3]._u32[0], n = c->gpr[4]._u32[0];
+    do {
+        free_buffer(c, c->ls[at & SPU_LS_MASK], c->ls[(at + 1) & SPU_LS_MASK]);
+        at += 2;
+    } while (--n);
+    if (v) verify_api_out(t_job_worker, WWS_API_FREEBUFS);
+    for (int k = 0; k < 4; k++) c->gpr[3]._u32[k] = 0xFFFFFFFFu;
+    api_ret(c);
+}
+
+/* +0x50: the module's check of its own tables: returns at once while the word at LS 0xDC0 is 0, and it always is here */
+static void api_audit(spu_context* c) { api_ret(c); }
+
 void wws_native_api_register(void)
 {
     extern void wws_runner_link(void);
-    extern void wws_runner1_link(void);
-    wws_runner_link();
-    wws_runner1_link();                /* libs/spurs/wws_runner_inf1.c (inFamous 1) */                 /* keeps libs/spurs/wws_runner.c (its constructor) in the link */
-    /* once, and every caller returns only after it is done (the pool's workers are created at the same time) */
+    wws_runner_link();                 /* keeps libs/spurs/wws_runner.c (its constructor) in the link */
     static volatile long once = 0;
-    long st = 0;
-    if (!__atomic_compare_exchange_n(&once, &st, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&once, __ATOMIC_ACQUIRE) != 2) SwitchToThread();
-        return;
-    }
+    if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
     spu_begin_image(WWS_NATIVE_IMAGE);
-    const uint32_t* A = wws_pm()->api;
-    /* the policy module's own functions (what api_lifted reaches), the API entries excepted */
-    unsigned copied = 0;
-    for (uint32_t a = 0xA00; a < 0xA00 + WWS_PM_SIZE; a += 4) {
-        int api = 0;
-        for (int k = 0; k < 9; k++) api |= A[k] == a;
-        api |= a == WWS_JOB_RET_LS;                      /* the job's return: job_return_stop */
-        void (*f)(spu_context*) = api ? NULL : spu_find_function(WWS_PM_IMAGE, a);
-        if (f) { s_pm_fn[(a - 0xA00) / 4] = f; spu_register_function(a, getenv("WWS_API_TRACE") ? pm_trace : f); copied++; }
-    }
-    spu_register_function(WWS_JOB_RET_LS, job_return_stop);
-    {   /* a registry entry of image 0 answers for every image (spu_lookup: first match): two addresses nobody has */
-        extern void (*spu_lookup(uint32_t addr, int image_id))(spu_context*);
-        uint32_t a = 0x9F8u;
-        while (a > 0x400u && (spu_lookup(a, WWS_NATIVE_IMAGE) || spu_lookup(a + 4, WWS_NATIVE_IMAGE))) a -= 8;
-        s_k_exit_ls = a; s_k_poll_ls = a + 4;
-    }
-    spu_register_function(K_POLL_LS, k_poll);
-    spu_register_function(K_EXIT_LS, k_exit);
-    fprintf(stderr, "[wws] native API: %u policy module functions under image %d (for the lifted API calls)""\n", copied, WWS_NATIVE_IMAGE);
-    spu_register_function(A[0], api_lifted);
-    spu_register_function(A[1], api_get_buffer);
-    spu_register_function(A[2], api_get_buffers);
-    spu_register_function(A[3], api_alloc_tag);
-    spu_register_function(A[4], api_free_tag);
-    spu_register_function(A[5], api_load_next_job);
-    spu_register_function(A[6], api_lifted);
-    spu_register_function(A[7], api_lifted);
-    spu_register_function(A[8], api_lifted);
+    static void (*const fn[WWS_API_N])(spu_context*) = {
+        api_exec, api_get_buffer, api_get_buffers, api_alloc_tag, api_free_tag, api_load_next_job,
+        api_free_buffer, api_free_buffers, api_audit
+    };
+    for (int k = 0; k < WWS_API_N; k++) spu_register_function(g_wws_pm.api[k], fn[k]);
     spu_begin_image(0);
-    __atomic_store_n(&once, 2, __ATOMIC_RELEASE);
 }
 

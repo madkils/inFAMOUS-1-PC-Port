@@ -65,53 +65,6 @@ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
 
 extern uint8_t* vm_base;
 
-static int64_t sys_tty_write(ppu_context* ctx);
-
-/* Syscall 988. On lv2 it is sys_dbg_set_mask_to_ppu_exception_handler(u64 mask, u64 flags); the alias to
- * sys_tty_write below is for SDK-era CRTs that print through 988. Firmware liblv2's fatal-error helpers
- * (inFamous 1: 0x3000C790 / 0x3000C824) call it as (8 or 0x10, 0) right before they print a message and
- * exit -- a buffer of 0 is never a tty write. Those calls return OK and are reported once per caller:
- * r0 still holds the caller's LR there (the helper copies LR to r0 before the syscall), r28 the format
- * string, and the helper's varargs sit in its frame (r4.. saved at r1+0xD8 for mask 8, r1+0x118 for 0x10).
- * Anything else goes to sys_tty_write as before. */
-static uint32_t lv2r_be32(uint32_t ea)
-{
-    const uint8_t* p = vm_base + ea;
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-static int64_t sys_988_dbg_mask_or_tty(ppu_context* ctx)
-{
-    const uint64_t mask = ctx->gpr[3];
-    if ((uint32_t)ctx->gpr[4] != 0 || mask == 0 || mask > 0xFF || !vm_base)
-        return sys_tty_write(ctx);
-    static uint32_t seen[32]; static int nseen = 0;
-    const uint32_t caller = (uint32_t)ctx->gpr[0];
-    int known = 0;
-    for (int i = 0; i < nseen; i++) if (seen[i] == caller) known = 1;
-    if (!known && nseen < 32) {
-        seen[nseen++] = caller;
-        const uint32_t fmt = (uint32_t)ctx->gpr[28];
-        char text[256] = {0};
-        if (fmt >= 0x10000u && fmt < 0xF0000000u)
-            for (int i = 0; i < 255; i++) { const char c = (char)vm_base[fmt + (uint32_t)i]; if (!c) break; text[i] = c; }
-        const uint32_t sp = (uint32_t)ctx->gpr[1];
-        const uint32_t va = sp + (mask == 0x10 ? 0x118u : 0xD8u);
-        fprintf(stderr, "[lv2-fatal] tid=%llu caller lr=0x%08X mask=0x%llX fmt=0x%08X \"%s\" args %08X %08X %08X %08X chain:",
-                (unsigned long long)ctx->thread_id, caller, (unsigned long long)mask, fmt, text,
-                lv2r_be32(va + 4), lv2r_be32(va + 12), lv2r_be32(va + 20), lv2r_be32(va + 28));
-        uint32_t s = sp;
-        for (int i = 0; i < 24 && s >= 0x10000u && s < 0xF0000000u; i++) {
-            const uint32_t nsp = lv2r_be32(s);
-            if (nsp <= s || nsp >= 0xF0000000u) break;
-            fprintf(stderr, " %08X", lv2r_be32(nsp + 0x10));
-            s = nsp;
-        }
-        fprintf(stderr, "\n");
-        fflush(stderr);
-    }
-    return 0;   /* CELL_OK: the mask is "set" */
-}
-
 static int64_t sys_tty_write(ppu_context* ctx)
 {
     /* s32 sys_tty_write(s32 ch, const void* buf, u32 len, u32* pwritelen) */
@@ -608,10 +561,7 @@ static int spu_limits_busy(uint32_t spu_limit, uint32_t raw_limit,
             if (controllable < 1) controllable = 1;
             physical += g->num_threads - 1;
         } else if (g->has_sched) {
-            /* (inF1 port) SPURS_EXTRA_SPUS threads are host extras, not PS3 SPUs: counting them refused the
-             * title's second SPURS instance (1 SPU, prio 255) -- inF1 ran with no sound */
-            const uint32_t nt = g->num_threads - g->spurs_extra;
-            if (controllable < nt) controllable = nt;
+            if (controllable < g->num_threads) controllable = g->num_threads;
         } else {
             physical += g->num_threads;
         }
@@ -726,17 +676,6 @@ static int64_t sys_spu_thread_group_create_handler(ppu_context* ctx)
     { static int extra = -1;
       if (extra < 0) { const char* e = getenv("SPURS_EXTRA_SPUS"); extra = e ? atoi(e) : 0;
                        if (extra > 3) extra = 3; if (extra < 0) extra = 0; }
-      /* (inF1 port) SPURS_EXTRA_SPUS1=<n>: the same for a 1-SPU SPURS instance (inFamous 1's second one runs
-       * the task images 2-8 and saturates its one SPU) */
-      static int extra1 = -1;
-      if (extra1 < 0) { const char* e = getenv("SPURS_EXTRA_SPUS1"); extra1 = e ? atoi(e) : 0;
-                        if (extra1 > 3) extra1 = 3; if (extra1 < 0) extra1 = 0; }
-      if (extra1 && !strcmp(g->name, "CellSpursKernelGroup") && num == 1) {
-          g->spurs_base  = num;
-          g->spurs_extra = (uint32_t)extra1;
-          g->num_threads = num + (uint32_t)extra1;
-          fprintf(stderr, "[SPU] group 0x%X: SPURS_EXTRA_SPUS1=%d -> %u SPU threads\n", g->id, extra1, g->num_threads);
-      } else
       if (extra && !strcmp(g->name, "CellSpursKernelGroup") && num >= 2 && num + (uint32_t)extra <= 8) {
           g->spurs_base  = num;
           g->spurs_extra = (uint32_t)extra;
@@ -1133,9 +1072,6 @@ static void* spu_exec_thread_proc(void* arg)
 #endif
     ps3_host_qos_self(1);   /* PS3_QOS (host_qos.h): the SPUs set the frame rate */
     ps3_host_place_self(PS3_PLACE_SPU);   /* PS3_CPU_PLACE (host_place.h) */
-    /* PS3_SOUND_CORE (host_place.h, inF1 port): the one-SPU SPURS instance is the sound driver's */
-    { spu_group_t* g = spu_find_group(t->group_id);
-      if (g && g->num_threads == 1 && !strncmp(g->name, "CellSpursKernel", 15)) ps3_host_place_sound_self(); }
     /* PS3_HOT_QOS=1: on an SPU-bound title these threads are the frame-rate
      * ceiling, and at the default QoS macOS is free to run them on the
      * efficiency cores. Above-normal maps to QOS_CLASS_USER_INTERACTIVE on
@@ -1378,65 +1314,13 @@ static DWORD WINAPI spurs_extra_fixup_main(LPVOID p)
     spu_group_t* g = (spu_group_t*)p;
     const uint32_t ea = g->spurs_ea, base = g->spurs_base, all = g->spurs_base + g->spurs_extra;
     if (!ea || !vm_base) return 0;
-    /* (inF1 port, 2026-12-05) SPURS_EXTRA_READY=1: raising max contention alone left the clones idle (inF2:
-     * libsre/the job manager also write each workload's readyCount, CellSpurs +0x00.., capped at the SPU
-     * count). Also raise a readyCount at exactly the title's count to the real one -- with a compare-exchange,
-     * so a store of the job manager's (0 when its list runs dry) is never overwritten -- polled every 1 ms.
-     * Every 10 s: which readyCount values were seen per workload, to tell whether it ever sits at the count. */
-    const char* er = getenv("SPURS_EXTRA_READY");
-    const int ready = er && er[0] == '1';
-    /* With SPURS_EXTRA_READY only "job manager" workloads are widened: their readyCount is only ever 0 or the
-     * SPU count. A workload that asks for any other number (a taskset: one per ready task -- the audio task's,
-     * inF1 had no sound with every workload widened) keeps its own limits; once seen, it is put back. */
-    uint32_t seen[16][9] = {{0}}; uint32_t raised = 0; DWORD t0 = GetTickCount(); int reports = 0;
-    uint8_t other[16] = {0}, jm[16] = {0};
     for (;;) {
         for (uint32_t w = 0; w < 16; w++) {
             uint8_t* m = vm_base + ea + 0x50 + w;                  /* SPURS_WKL_MAXCONT */
-            uint8_t* rc = vm_base + ea + 0x00 + w;                 /* SPURS_WKL_READY1 */
-            uint8_t v = __atomic_load_n(rc, __ATOMIC_RELAXED);
-            seen[w][v > 8 ? 8 : v]++;
-            if (ready && base > 1) {   /* a 1-SPU instance: every workload is widened */
-                if (v && v != (uint8_t)base && v != (uint8_t)all && !other[w]) {
-                    other[w] = 1;
-                    uint8_t x = (uint8_t)all;
-                    __atomic_compare_exchange_n(m, &x, (uint8_t)base, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-                    fprintf(stderr, "[SPU] SPURS_EXTRA: workload %u asks for %u SPUs: left at its own limit\n", w, v);
-                }
-                if (v == (uint8_t)base && !other[w]) jm[w] = 1;
-                if (!jm[w] || other[w]) continue;
-            }
             if (__atomic_load_n(m, __ATOMIC_RELAXED) == (uint8_t)base)
                 __atomic_store_n(m, (uint8_t)all, __ATOMIC_RELAXED);
-            if (ready && v == (uint8_t)base &&
-                __atomic_compare_exchange_n(rc, &v, (uint8_t)all, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                raised++;
         }
-        if (GetTickCount() - t0 >= 10000 && reports < 30) {
-            t0 = GetTickCount(); reports++;
-            if (reports == 1)   /* what each workload is: CellSpurs +0xE00 nameClass / nameInstance (char* EAs) */
-                for (uint32_t w = 0; w < 16; w++) {
-                    const uint8_t* h = vm_base + ea + 0xE00 + w * 0x10;
-                    const uint32_t nc = ((uint32_t)h[4] << 24) | (h[5] << 16) | (h[6] << 8) | h[7];
-                    const uint32_t ni = ((uint32_t)h[12] << 24) | (h[13] << 16) | (h[14] << 8) | h[15];
-                    if (!nc && !ni) continue;
-                    char a[33] = {0}, b[33] = {0};
-                    for (int k = 0; k < 32 && nc && vm_base[nc + k]; k++) a[k] = (char)vm_base[nc + k];
-                    for (int k = 0; k < 32 && ni && vm_base[ni + k]; k++) b[k] = (char)vm_base[ni + k];
-                    fprintf(stderr, "[SPU] SPURS workload %u: '%s' / '%s' maxcont %u\n", w, a, b, vm_base[ea + 0x50 + w]);
-                }
-            fprintf(stderr, "[SPU] SPURS_EXTRA readyCount seen (base %u, all %u, raised %u):", base, all, raised);
-            for (uint32_t w = 0; w < 16; w++) {
-                uint32_t tot = 0; for (int k = 0; k < 9; k++) tot += seen[w][k];
-                if (!tot || seen[w][0] == tot) continue;
-                fprintf(stderr, " w%u[", w);
-                for (int k = 1; k < 9; k++) if (seen[w][k]) fprintf(stderr, " %d:%u%%", k, (unsigned)(100ull * seen[w][k] / tot));
-                fprintf(stderr, " ]");
-            }
-            fprintf(stderr, "\n");
-            memset(seen, 0, sizeof seen); raised = 0;
-        }
-        Sleep(ready ? 1 : 50);
+        Sleep(50);
     }
     return 0;
 }
@@ -2229,13 +2113,6 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
             }
             result = rc == 0 ? CELL_OK : CELL_EBUSY;
         }
-        /* SPU_EVTTRACE=1 (inF1 port): every SPU user event (send/throw_event) with the queue it
-         * reached -- or none (ENOTCONN), which strands a PPU thread waiting on the right queue. */
-        { static int on = -1; if (on < 0) on = getenv("SPU_EVTTRACE") ? 1 : 0;
-          static int n; if (on && PS3_LOG_FIRST(n, 200))
-              fprintf(stderr, "[spu-evt] spu=0x%X img=%d %s port=%u value=0x%06X data=0x%08X -> queue %u (%s)\n",
-                      spu->spu_id, spu->image_id, code < 64 ? "send" : "throw", port, value & 0xFFFFFFu, data,
-                      queue, !queue ? "NOT CONNECTED" : result == CELL_OK ? "ok" : "failed"); }
     }
     if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);
     return 1;
@@ -2806,6 +2683,7 @@ static int64_t sys_process_get_sdk_version_handler(ppu_context* ctx)
  * EINVAL; main memory, the sys_memory window and RSX local memory are
  * reservation-capable; PPU stacks and sys_vm regions are not, and answer
  * EPERM; anything outside those is EINVAL. */
+int sys_mem_in_window(uint32_t addr);   /* sys_memory.c */
 static int64_t sys_process_is_spu_lock_line_reservation_address(ppu_context* ctx)
 {
     uint32_t addr  = (uint32_t)ctx->gpr[3];
@@ -2816,8 +2694,8 @@ static int64_t sys_process_is_spu_lock_line_reservation_address(ppu_context* ctx
         rc = (int64_t)(int32_t)CELL_EINVAL;
     } else if (addr >= VM_MAIN_MEM_BASE && addr < VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE) {
         rc = 0;                                   /* main memory */
-    } else if (addr >= 0x40000000u && addr < 0x50000000u) {
-        rc = 0;                                   /* sys_memory window */
+    } else if (sys_mem_in_window(addr)) {
+        rc = 0;                                   /* sys_memory window (and its spill, sys_memory.c) */
     } else if (addr >= 0xC0000000u && addr < 0xD0000000u) {
         rc = 0;                                   /* RSX local memory */
     } else if (addr >= 0xD0000000u && addr < 0xE0000000u) {
@@ -3049,7 +2927,7 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
     /* Some SDK-era CRTs (Tokyo Jungle, Sonic/Gunstar hubs, 4 Elements HD) issue
      * sys_tty_write under the alternate number 988 (0x3DC) instead of 403; an
      * unimplemented return derails the CRT init table-walk into abort(). Alias it. */
-    lv2_syscall_register(tbl, 988, sys_988_dbg_mask_or_tty);
+    lv2_syscall_register(tbl, 988, sys_tty_write);
 
     /* sys_ss_get_open_psid (console PSN/NP identity) — LBP 1.30 reads it during
      * boot; the unimplemented stub left the out-param as garbage. */

@@ -1,0 +1,8 @@
+# Functions that another edition's compiler wrote with other registers or in another order, looked at by hand: they do the same.
+# tools/edition.py cannot see that by itself, and would leave the PC functions off that do their work.
+#
+# <function, American disc>  <its hash in the other edition>  # what is different
+0035F460  65811ec2ff  # two things and which of them is the first: r18 and r19 have changed places
+0046E520  a44c34873e  # sorting: two comparisons with their sides changed
+004A7C28  6b93969bea  # gives a list's parts back: reads the next one after it was stored, not before
+004C1128  3db2ec1e28  # makes a list longer: the loop that clears the new places also fetches memory ahead

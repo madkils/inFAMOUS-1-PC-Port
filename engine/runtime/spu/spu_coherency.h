@@ -92,6 +92,9 @@ void spu_coh_notify_write(uint32_t ea);
 /* Remove a context from the reserving set. MUST be called before a
  * transient (stack-allocated) spu_context goes out of scope. */
 void spu_coh_unregister(spu_context* ctx);
+/* (spu-cost) whether ctx is in the reserving set now (no lock: a racy look, exact for the calling thread's own
+ * context, which only that thread adds) */
+int spu_coh_registered(const spu_context* ctx);
 void spu_process_barrier(void);
 void spu_coh_forget_range(uintptr_t lo, uintptr_t hi);  /* thread exit */
 /* As above, but leaves `self`'s own reservation alone: an SPU's own MFC
@@ -108,6 +111,10 @@ void spu_coh_ppu_reserve(uint32_t ea);
 int  spu_coh_ppu_holds(uint32_t ea);
 void spu_coh_ppu_drop(void);
 void spu_coh_ppu_thread_exit(void);
+
+/* An SPU has just published a reservation on ea's line (SPU_RESV_SET(c, ea, 1)): writers look for it from now on. Every place that sets a
+ * valid reservation has to call it, before its last look at the line (see s_want in spu_coherency.c). */
+void spu_coh_published(uint32_t ea);
 
 /* Count of LR events delivered. A parked SPURS service that never wakes with
  * this at zero is a coherence miss; nonzero moves the question downstream. */

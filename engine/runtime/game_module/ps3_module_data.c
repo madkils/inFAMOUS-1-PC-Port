@@ -64,6 +64,12 @@ extern const uint64_t function_table_count;
 #  define ROW_R(type, name, dims) { #name, (void*)&name, (uint32_t)sizeof(name), PS3_MODULE_VAR_R },
 #  define ROW_C(type, name, dims) { #name, (void*)&name, (uint32_t)sizeof(name), PS3_MODULE_VAR_C },
 #endif
+/* Defined by any native SPU job that includes spu_dma.h; a module without one still has to have it. */
+#if defined(_MSC_VER)
+__declspec(selectany) int g_spu_get_wide = -1;
+#else
+__attribute__((weak)) int g_spu_get_wide = -1;
+#endif
 static const ps3_module_var s_vars[] = { PS3_MODULE_VARS(ROW_R, ROW_C) PS3_MODULE_HVARS(ROW_R) };
 #undef ROW_R
 #undef ROW_C

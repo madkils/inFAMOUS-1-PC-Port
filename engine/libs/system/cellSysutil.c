@@ -7,6 +7,8 @@
 
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
+#include "ps3emu/ps3_host_exit.h"   /* ps3_host_end */
+#include "ps3emu/ps3_stopped.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +81,15 @@ void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
     s_event_queue[s_event_tail].status = status;
     s_event_queue[s_event_tail].param  = param;
     s_event_tail = next;
+}
+
+/* A system event goes to every registered slot, as on the console (the OSK's
+ * FINISHED etc.). Guest thread only, like the queue itself. */
+void ps3_sysutil_queue_event_all(uint32_t status, uint32_t param)
+{
+    for (int i = 0; i < CELL_SYSUTIL_MAX_CALLBACKS; i++)
+        if (s_callbacks[i].registered && s_callbacks[i].guest_opd)
+            cellSysutilQueueEvent(i, status, param);
 }
 
 /* Dialog and other one-shot completions carry their own OPD, rather than a
@@ -225,6 +236,9 @@ s32 cellSysutilCheckCallback(void)
     /* A pending PSN terms-of-service answer (cellSysutilNpEula.c) joins the
      * completions, so this same poll runs the title's callback. */
     { extern void ps3_np_eula_tick(void); ps3_np_eula_tick(); }
+    /* The on-screen keyboard's events (cellOskDialog.c): the player finished
+     * or cancelled -> FINISHED / INPUT_CANCELED, delivered on this poll. */
+    { extern void ps3_osk_tick(void); ps3_osk_tick(); }
     drain_guest_completions();
     /* No cellMsgDialog_pump() here: #155 replaced that mechanism with
      * drain_guest_completions() above, deferring a dialog answer to this poll
@@ -415,6 +429,8 @@ static s32 sysutil_language(void)
         for (unsigned i = 0; host[0] && i < sizeof k / sizeof k[0]; i++)
             if (sysutil_ieq(host, k[i].code)) { lang = k[i].id; from = "host"; break; }
     }
+    /* Brazilian Portuguese came to the PS3 after this game (2009): it knows Portugal's only, and answered the other with English */
+    if (lang == CELL_SYSUTIL_LANG_PORTUGUESE_BR) lang = CELL_SYSUTIL_LANG_PORTUGUESE_PT;
     printf("[cellSysutil] system language %d (%s)\n", (int)lang, from);
     s_sysutil_lang = lang;
     return lang;
@@ -687,8 +703,8 @@ s32 cellSysutilIsMeetingApp(void)
  * calls sys_process_exit, which ends the process here (exit()). A title that
  * has not done so within PS3_QUIT_GRACE_MS (default 3000) is ended for it,
  * as the console does: once no save is being written (cellSaveData.c
- * ps3_savedata_busy, waited on for up to 10 s), with stdio flushed and the
- * atexit handlers run, exit(0). 0 is a normal end for the launcher
+ * ps3_savedata_busy, waited on for up to 10 s), with the atexit handlers run
+ * and stdio flushed (ps3_host_end), status 0: a normal end for the launcher
  * (--exit-with-game, the Steam shortcut). Runs on its own thread, so the
  * caller (the main thread, the frame clock) returns at once; a second request
  * is ignored.
@@ -717,6 +733,11 @@ static void* host_quit_thread(void* unused)
     fflush(stdout);
     const int step = 50;
     for (int t = 0; t < grace; t += step) {
+        if (t == 2000) {   /* PS3_HANG_DUMP=1: what it waits for */
+            extern void ps3_thread_dump_now(const char* why);
+            const char* const e = getenv("PS3_HANG_DUMP");
+            if (e && *e == '1') ps3_thread_dump_now("asked to end 2 s ago");
+        }
 #ifdef _WIN32
         Sleep(step);
 #else
@@ -734,13 +755,7 @@ static void* host_quit_thread(void* unused)
     }
     printf("[quit] the game did not exit on its own; ending it (save in flight: %s, waited %d ms) -> exit 0\n",
            ps3_savedata_busy() ? "yes, gave up" : "no", waited);
-    fflush(NULL);
-    exit(ps3_host_exit_status(0));
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
+    ps3_host_end(0);
 }
 
 static volatile int s_host_quit;
@@ -750,6 +765,8 @@ int ps3_host_quitting(void) { return __atomic_load_n(&s_host_quit, __ATOMIC_ACQU
 void ps3_host_quit(const char* why)
 {
     if (__atomic_exchange_n(&s_host_quit, 1, __ATOMIC_ACQ_REL)) return;
+    ps3_host_quit_limit();                  /* before the first line: a log pipe nobody reads blocks a printf for ever */
+    ps3_stopped_hold(1);                    /* the game shows no more frames while it ends (3 to 5 s): that is no stop to report */
     printf("[quit] requested (%s)\n", why ? why : "host");
     fflush(stdout);
 #ifdef _WIN32
@@ -759,8 +776,7 @@ void ps3_host_quit(const char* why)
     pthread_t th;
     if (pthread_create(&th, NULL, host_quit_thread, NULL) == 0) { pthread_detach(th); return; }
 #endif
-    fflush(NULL);
-    exit(ps3_host_exit_status(0));
+    ps3_host_end(0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -770,7 +786,9 @@ void ps3_host_quit(const char* why)
  * goes through ps3_host_exit_status:
  *  - started by the launcher (tools/play.ps1 sets PS3_LAUNCHER_RESTART=1):
  *    the exit status is PS3_EXIT_RESTART, and the launcher starts the game
- *    again with the same settings (its session log goes on);
+ *    again with the same settings (its session log goes on). With
+ *    PS3_LAUNCHER_PID=<n> only while that process is there: a player may
+ *    close the launcher's window, the game goes on without it;
  *  - otherwise the relauncher the overlay registered (vk_overlay.cpp: this
  *    exe again, with the command line, environment and working directory the
  *    process started with) starts the new process, which waits for this one
@@ -784,10 +802,33 @@ static int (*s_relaunch)(void);
 
 void ps3_host_set_relauncher(int (*fn)(void)) { s_relaunch = fn; }
 
+#ifdef _WIN32
+static HANDLE s_launcher;
+#endif
+void ps3_host_launcher_init(void)
+{
+#ifdef _WIN32
+    /* opened at the start: later the number could be another program's */
+    const char* p = getenv("PS3_LAUNCHER_PID");
+    const DWORD pid = p ? (DWORD)strtoul(p, NULL, 10) : 0;
+    if (pid) s_launcher = OpenProcess(SYNCHRONIZE, FALSE, pid);
+#endif
+}
+/* The launcher that started this game does <what> with its exit status, and is still there (its window may have been closed) */
+static int launcher_does(const char* what)
+{
+    const char* l = getenv(what);
+    if (!l || l[0] != '1') return 0;
+#ifdef _WIN32
+    if (getenv("PS3_LAUNCHER_PID")) return s_launcher && WaitForSingleObject(s_launcher, 0) == WAIT_TIMEOUT;
+#endif
+    return 1;
+}
+static int launcher_restarts(void) { return launcher_does("PS3_LAUNCHER_RESTART"); }
+
 int ps3_host_can_restart(void)
 {
-    const char* l = getenv("PS3_LAUNCHER_RESTART");
-    return (l && l[0] == '1') || s_relaunch != NULL;
+    return s_relaunch != NULL || launcher_restarts();
 }
 
 /* [update] F2 > Update's "Update when I quit" / "Quit and update now"
@@ -795,11 +836,7 @@ int ps3_host_can_restart(void)
 static volatile int s_host_update;
 static volatile int s_update_said;
 
-int ps3_host_can_update(void)
-{
-    const char* l = getenv("PS3_LAUNCHER_UPDATE");
-    return l && l[0] == '1';
-}
+int ps3_host_can_update(void) { return launcher_does("PS3_LAUNCHER_UPDATE"); }
 
 void ps3_host_set_update(int on)
 {
@@ -827,8 +864,7 @@ int ps3_host_exit_status(int code)
         return PS3_EXIT_UPDATE;
     }
     if (!__atomic_load_n(&s_host_restart, __ATOMIC_ACQUIRE)) return code;
-    const char* l = getenv("PS3_LAUNCHER_RESTART");
-    if (l && l[0] == '1') {
+    if (launcher_restarts()) {
         if (!__atomic_exchange_n(&s_restart_done, 1, __ATOMIC_ACQ_REL)) {
             fprintf(stderr, "[restart] exit 0x%X: the launcher starts the game again\n", (unsigned)PS3_EXIT_RESTART);
             fflush(NULL);

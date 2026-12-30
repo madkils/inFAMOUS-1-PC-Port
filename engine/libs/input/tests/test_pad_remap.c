@@ -184,7 +184,7 @@ static void test_sparse_file(void)
     if (!text) return;
     CHECK(strstr(text, "# my controls\n[keyboard]\ncross = \"Shift\"   # jump on Q\ndpad_up = \"T\"\n"
                        "unknown_thing = \"x\"\ncircle   = \"Q\"\nsquare   = \"F\"\n") == text);
-    CHECK(strstr(text, "\nrs_right = \"L\"\nlayout   = 2\n\n# camera\n[mouse]\nsensitivity = 2.0\n[controller.xbox]\n"
+    CHECK(strstr(text, "\nrs_right = \"L\"\nview     = \"\"\nlayout   = 2\n\n# camera\n[mouse]\nsensitivity = 2.0\n[controller.xbox]\n"
                        "select = \"back\"\n\n[mouse_buttons]\ncross    = \"\"\n"));
     CHECK(strstr(text, "\n[controller]\ncross    = \"a\"\n"));
     { const char* kb = strstr(text, "[keyboard]");
@@ -369,7 +369,7 @@ static void test_capture(const char* cellpad)
     CHECK(prm_capture_key(41, 0, &in, &why) == PRM_CAP_CANCEL);                     /* Esc */
     CHECK(prm_capture_key(41, 1, &in, &why) == PRM_CAP_CANCEL);
     static const struct { int sc; const char* word; } kept[] = {
-        { 58, "F1" }, { 59, "F2" }, { 60, "F3" }, { 64, "F7" }, { 66, "F9" }, { 68, "F11" }, { 70, "Print Screen" },
+        { 58, "F1" }, { 59, "F2" }, { 60, "F3" }, { 61, "F4" }, { 64, "F7" }, { 66, "F9" }, { 68, "F11" }, { 70, "Print Screen" },
         { 227, "Windows" }, { 231, "Windows" },
     };
     /* Alt binds (GitHub #68): its own key-down arrives with the Alt modifier set */

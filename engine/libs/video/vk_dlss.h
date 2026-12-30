@@ -16,6 +16,8 @@ typedef struct {
     unsigned w, h;
 } vk_dlss_image;
 
+/* [drs] the ladder's render sizes: a feature for each, made together (n = 0: the input's size alone) */
+void vk_dlss_set_steps(int n, const uint32_t* w, const uint32_t* h);
 int  vk_dlss_active(void);                                   /* [live] DLSS chosen now and NGX ready */
 int  vk_dlss_ready(void);                                    /* NGX ready (DLSS can run on this GPU), chosen or not */
 int  vk_dlss_wanted(void);                                   /* PS3RECOMP_UP_DLSS=1 and built with the SDK */
@@ -29,6 +31,10 @@ int  vk_dlss_evaluate(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier bar,
                       const vk_dlss_image* color, const vk_dlss_image* depth, const vk_dlss_image* mv,
                       const vk_dlss_image* mask, const vk_dlss_image* out,
                       float jx, float jy, int reset, float frame_ms);
+/* Does the model that takes iw to ow read the mask (vk_postfx_reactive)? K, the usual one, does not: its pictures are the same to the
+ * last bit with and without. PS3RECOMP_UP_DLSS_MASK=1 / 0 = always / never make it. */
+int  vk_dlss_reads_mask(unsigned iw, unsigned ow);
+void vk_dlss_model(int letter);      /* for tools/upscale_lab: this model from now on, 0 = as the settings say; the device has to be idle */
 void vk_dlss_shutdown(void);
 int  vk_dlss_state(void);   /* 0 not built (no SDK), 1 not chosen, 2 running, 3 chosen but unavailable */
 

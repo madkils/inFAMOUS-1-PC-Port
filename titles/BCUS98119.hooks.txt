@@ -1,0 +1,279 @@
+# inFAMOUS (BCUS98119): game functions whose entry gets a hook slot (PPU_HOOK_FILE, engine/tools/ppu_fastpath.py),
+# filled by port/title_hooks.cpp and by the table in natives/main/main_thread.cpp. One address a line. An empty slot costs a load and a branch never taken per call.
+0041FC38   # wait until job group 3 of a job context (r3) reaches the marker at r3+0x2A: polls func_0041D028, no sleep
+00287058   # the once-a-frame pass over all objects: starts their jobs and polls until the SPUs have finished them
+003AA840   # the end of a frame's drawing commands: moves the command reader's end pointer (its bell, port/title_hooks.cpp)
+0009D0D8   # the loader's slice, once a frame on the main thread: steps the streaming queues of r3 until its deadline (r3+8)
+00501C80   # hands the sound driver a group's volume (r3 the group, f1 0 .. 1): the player's volumes (port/sound_volumes.cpp)
+
+# natives/main: functions that run as PC code (main_thread.cpp)
+003559D0   # node_get_local_matrix
+00355420   # node_update_world_matrix
+003576C8   # node_get_world_matrix
+00355188   # node_get_position
+00355D00   # node_velocity_motion
+00356820   # node_spin_motion
+00351AA8   # body_get_motion
+00355B10   # node_get_motion
+003566D8   # parent_get_motion
+00286658   # object_get_motion
+00470238   # matrix_multiply
+00487530   # matrix_for_normals
+00385700   # box_through_matrix
+004B8B58   # part_get_matrix
+0037EFA8   # matrices_close
+003814A0   # matrix_decompose
+00369118   # tree_trace_segment
+0011F230   # contact_add_below
+002AF2F8   # character_touch
+003305E0   # vehicle_touch
+00204138   # body_update_bounds
+004015D8   # job_is_done
+00447DAC   # memory_copy
+00448368   # memory_move
+00452AB0   # memory_fill
+004447C0   # fmod_float
+00195E68   # name_find
+00253028   # scene_find_things
+00114250   # attachment_follow
+00114BC0   # parts_update_bounds
+00202D00   # surfaces_remember
+00202E98   # surfaces_follow
+000285A0   # animation_update
+0027FDF0   # object_update
+003243F8   # world_update_lists
+003546A0   # node_begin
+00280E28   # object_begin
+00354F20   # node_step
+00354D88   # node_decide_state
+00280FB0   # object_follow
+0031F6B8   # object_draw
+000C1620   # light_write_record
+00166660   # light_follow
+00166708   # light_step
+002075F0   # ends_follow_box
+0020A930   # world_sort_ends
+00261360   # part_set_world
+00261438   # part_set_place
+00261598   # part_set_screen
+00261748   # part_set_normals
+00261910   # part_draw
+003F2EA0   # list_reserve
+003F0A90   # list_add_transfer
+00323E40   # part_draw_plain
+0025B9C8   # part_finish
+0029B460   # part_set_parameters
+002995F0   # mesh_draw
+00299AF8   # instance_set_values
+0025CD40   # program_patch
+0025E418   # material_begin
+0025CF00   # group_draw
+0031E090   # group_draw_lit
+00260C10   # material_draw
+0025BB90   # program_patch_row
+0025FD30   # materials_loaded
+003F3B28   # jobs_wait_for_ring
+002CFFE0   # jobs_wait_for_token (0041FC38 and 00287058, above: jobs_wait_for_group, world_update_objects)
+
+# the length of a frame and what depends on it
+00078AA0   # clock_tick (port/frame_time.cpp)
+00150FF0   # pad_ring_largest (natives/main/frame_time.cpp, as the rest)
+001523C0   # stick_filter
+0028E6F8   # sound_group_fade
+0028F218   # sound_groups_fade
+002887E0   # sound_volume_to_driver
+00289FB8   # sound_voice_update
+00066F00   # piece_touches
+002AA138   # blow_moment
+0007E4E0   # look_camera_turn
+0021C110   # effect_next_phase
+0017B260   # missile_strays
+00319A48   # turret_rates_target
+00317AE8   # turret_aims
+00047DF8   # looks (r4 what somebody sees with, r5 another one -> 1 seen)
+002EB8E8   # cover_search (r3 what chooses a place)
+00446C28   # sensor_filter (r3 a filter, r4 one of the pad's four sensors)
+00319E48   # turret_shoots
+00127CB0   # hero_hurt
+0013C090   # storm_goes_on
+0033F2A0   # shocks_in_water
+000CE808   # loads_count
+00200F70   # load_adds
+0007CAE0   # stick_mean
+0014F500   # camera_shakes
+0024CF58   # rumble_fades
+00391688   # map_scrolls (what scripts call VecSmooth)
+0039DAF8   # script_hurts (what scripts call damage)
+00209C70   # pile_step
+00278850   # clouds_move
+0010DBE8   # saves_step
+0021A020   # the end of the main loop's frame (PS3_FRAME_LOG)
+003FAE70   # clip_commands
+003FA538   # blend_commands
+003FD108   # tree_commands
+003FD620   # character_commands
+003F6C28   # character_job
+003F6FB8   # character_animation
+003F33A8   # module_command
+0044A5A8   # parts_sort
+003EF048   # place_from_end
+003EEA48   # place_free
+00026970   # pose_build_tree
+00024A10   # layers_advance
+00362680   # area_allocate
+000A84F8   # pack_step
+00361A30   # area_ask
+00361CE0   # area_ask
+000A5F68   # pack_add_things
+000A5C58   # pack_take_things
+004841F0   # table_find16
+002CEE48   # queue_make
+0021A268   # particles_make (memory_blocks.cpp)
+0021A080   # particles_begin
+00250638   # scene_lists_make: room for what the walks through the scene find (memory_blocks.cpp)
+002CF5C8   # job_submit
+003FF4E8   # animation_allocate
+003F0800   # list_place
+003F22E0   # job_close
+000B0ED0   # materials_submit
+00383008   # line_through_sphere
+00383290   # sphere_trace_line
+00202598   # surface_trace_line
+002065C0   # world_trace_line
+001E5040   # path_point
+001E56B8   # path_nearest
+001E08B8   # area_update
+001D7E50   # walk_area_at
+001D8140   # path_search
+00445BB0   # sine_float
+00444270   # arc_tangent2_float
+00444738   # floor_float
+00387640   # random_int
+003876A8   # random_float
+003885C0   # angle_wrap
+0037F948   # matrix_from_axis
+001F2AC0   # character_set_spot
+002BA8B0   # characters_choose_spots
+00324160   # part_sort_key
+00337878   # sphere_is_seen
+00337030   # box_is_seen
+000B0880   # view_add_part
+00114F60   # model_draw
+0014D858   # character_draw
+00252D78   # view_hide
+00252AC0   # view_solid
+00194238   # occluder_hide
+00193EC0   # occluder_solid
+001C5E30   # parts_in_box
+0021D4B0   # effects_step
+0021FB90   # emitter_step
+0021D210   # effect_place
+0024B2B0   # scene_draw
+0021A610   # effect_draw
+0021A4E0   # emitter_surface
+0025B7D8   # surface_by_name
+004541D0   # heap_take
+00453480   # heap_release
+003624D0   # memory_new
+003622E0   # memory_new_aligned
+003622B8   # memory_new_pair
+003621E0   # memory_delete
+00361FD8   # memory_delete
+00361B78   # memory_return
+00362588   # area_open
+00362820   # area_close
+0034CE38   # map_icons
+002235C0   # particles_send
+0022E680   # arcs_send
+000DF220   # script_run
+000DB480   # script_find
+00257790   # shadow_cascade_fit (engine/libs/game/inf1_shadowcache.c, as the next three; docs/SHADOWS.md)
+00255D70   # shadow_readers_matrix
+002541E8   # shadow_view_kick
+00253CF8   # shadow_view_pass
+
+# port/spoons_probe.cpp: only counted, and only with PS3_SPOONS_PROBE or PS3_COUNTS_LOG
+0009C9C0   # loads everything that is queued, without a time limit
+000A0648   # a memory slot for a pack (r4)
+00248BF0   # the spawner of people
+00306370   # traffic
+00249A30   # parked cars
+0032D608   # the end of a frame's copies of shader programs
+00232650   # effects at the ends of lightning
+002A9B78   # one moment of a blow: what is near it
+00204F68   # physics: the objects that lean on each other
+002050F8   # physics: their contacts
+00206F28   # physics: takes objects out of a pile with more than 76 contacts
+00209DD8   # physics: one round
+00208E90   # what is near a shape
+00208300   # what is near a shape, too
+000F0FA0   # the objects of a class
+001167C8   # the end of a frame's drawing: how full its memory got
+0037DCD0   # pool_make: a pool is made (memory_blocks.cpp; the probe looks at it, too)
+0037DB58   # a pool gets more
+002223C8   # an emitter lets go of new particles
+00052EA0   # a script waits
+00053C30   # a script waits on the clock that goes on while the world stands
+001210E8   # a gun fires (counted in PS3_FRAME_LOG)
+002AED80   # health_set (r3 somebody, f1 the health from now on): for the log only
+
+# port/texture_ahead.cpp (PS3_TEX_AHEAD)
+000A43A8   # a package's texture entry is registered (r3 the package, r4 the entry)
+000A7720   # a package waits for the packages it needs (r3 the package)
+
+# the static city (engine/libs/game/pc_city_game_inf1.c)
+00250340   # cell_add_static
+00250230   # cell_remove_static
+00250740   # cell_clear
+00112188   # thing_hide
+00112178   # thing_show
+00112148   # object_hide
+00112058   # thing_pieces
+0016C838   # lamp_shines
+000BA628   # picture_begin
+000B8310   # picture_drawn (the set-up of the picture's group 3)
+000B1470   # classes_empty_out
+00251490   # walk_kick
+00251DE0   # mover_joins
+00251398   # mover_leaves
+002527A8   # mover_moves
+
+# maps of the casters that stand still (engine/libs/game/inf1_shadowstill.c); it also takes the city's 251490, 112188, 112178 and 112148
+00254900   # shadow_view_draw
+002520E0   # cell_lists_anew
+
+# the states of the sequence that brings the player into the world (port/title_hooks.cpp, PS3_LOAD_LOG)
+002C31F0   # load_state_a
+002C7930   # load_state_b
+
+# the world begins again: a death, a load, a mission started once more (port/test_play.cpp, tests only)
+002C5078   # world_begins
+
+# the loading screen's end (port/title_hooks.cpp, PS3_PC_LOAD_SCREEN)
+0023F6A0   # screen_go
+
+# reads a part of a file from an archive (engine/libs/game/inf1_archive.c, PS3_PC_ARCHIVE)
+0042BE38   # archive_read
+
+# ends the sound driver (port/title_hooks.cpp)
+00558AE0   # sound_end
+
+# the mouse turns the camera (port/mouse_camera.cpp, PS3_MOUSE_CAM_HOOK)
+00073AB8   # free_camera (r3 the camera behind him), a frame of it
+0006D8E8   # stick_turns (r3 the same camera, r4 1: the stick turns it from here on)
+00085440   # aim_camera (r3 the camera while he aims), a frame of it
+
+# each picture's camera for motion vectors (port/camera_view.cpp, PS3_PC_CAMERA); it takes classes_empty_out (B1470), too
+003321B8   # view_cut (r3 a view, r4 1: it does not go on from where it was)
+
+# the picture's shape and the field of view (port/wide_view.cpp, PS3RECOMP_ASPECT, PS3_FOV)
+00445270   # tangent (f1): by who calls it, the view's angle or the planes beside which people and cars appear; called from 12 places
+0031DE98   # hud_place_on_screen (r3 a piece of the HUD, v2 a place on the screen, -1 .. 1)
+
+# the water's waves 30 times a second (natives/main/water_steps.cpp, PS3_PC_WATER)
+000A98C8   # waves_step (r3 a set of waves), once a picture
+000AA108   # water_part_draw (r3 a material, r4 a part)
+
+# the Cheats page (port/cheats.cpp); set only while the cheat is on
+0010D5B0   # karma_adds (r3 the state, f1 how much, r5 why): what he does in the streets and in the story
+00219C78   # effect_part_may_begin (r3 the effect, r4 whose): the lightning is there in blue and in red

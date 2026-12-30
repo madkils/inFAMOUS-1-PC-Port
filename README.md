@@ -1,91 +1,66 @@
-# inFAMOUS 1 no PC: port nativo (Beta 1)
+# inFAMOUS 1 no PC: port nativo (Beta 2)
 
 A sua cópia de PS3 do inFAMOUS 1, convertida em um jogo de PC de verdade. **Sem emulador.**
+Por **Matheus Walysson**, com base no [infamous-port de SamiEnazi](https://github.com/SamiEnazi/infamous-port) (MIT).
 
-![Launcher](imagens/launcher.png)
+**[Baixar](../../releases)** · Windows 10/11 · [English below](#english)
 
-**[Baixar a Beta 1](../../releases)** · Windows 10/11 · [English below](#english)
+![O port rodando](imagens/jogo1.jpg)
 
 > Este projeto **não traz o jogo**. Você precisa da sua própria cópia de PS3. O instalador faz a conversão no seu PC.
 
-## O que tem
-- Resolução de 720p a 4K, DLSS, FSR 3 e FSR 1
-- Geração de quadros (AMD FSR 3)
-- Presets do Nativo ao PC fraco, com ajustes de sombras, objetos e imagem
-- Menu dentro do jogo: **F2**, ou segure **L3 + R3** no controle
-- Português de Portugal e inglês (os idiomas do disco europeu), troféus e saves
+## O que mudou da Beta 1
+- **Base nova e mais rápida**, a de SamiEnazi. No mesmo PC, save, trajeto e ajustes (1080p, sem geração de quadros):
 
-| | |
+| Ryzen 5 2600 + RTX 3050 | Beta 1 | Base da Beta 2 |
+|---|---|---|
+| Rua | 49 a 59 fps | 128 a 150 fps |
+| Grade e trilhos | 59 a 76 fps | 134 a 169 fps |
+
+- **Geração de quadros (AMD FSR 3)** no menu F2, trazida da Beta 1. Com ela ligada, o jogo para em 90 quadros próprios (até 180 na tela).
+- **O mesmo launcher e o mesmo menu da Beta 1**, em português do Brasil, com opções novas: pessoas e carros na rua, resolução dinâmica, volumes separados.
+- **Atualização automática:** o launcher procura versões novas nesta página, baixa, confere o arquivo por SHA-256 e instala sozinho. Dá para desligar em **Atualizar sozinho**.
+- Os saves da Beta 1 podem ser importados.
+
+| Launcher | Menu do jogo (F2) |
 |---|---|
-| ![Jogo](imagens/jogo1.jpg) | ![Jogo](imagens/jogo2.jpg) |
-
-![Menu](imagens/menu.jpg)
-
-## O que precisa
-- inFAMOUS **europeu** de PS3 (testado com BCES00609), com o EBOOT.BIN original: pasta com PS3_GAME ou ISO descriptografada
-- Windows 10 ou 11 de 64 bits e processador com AVX2
-- Placa de vídeo com Vulkan 1.3 e driver atualizado
-- 8 GB de RAM ou mais e 10 GB livres (mais 7 GB para copiar o jogo)
+| ![Launcher](imagens/launcher.png) | ![Menu](imagens/menu.jpg) |
 
 ## Como instalar
-1. Baixe o **inFamous.1.Beta.Setup.exe** em [Releases](../../releases) e abra.
-2. Escolha a sua cópia do jogo.
-3. O firmware do PS3 é baixado do site da Sony. Se já tiver o PS3UPDAT.PUP, pode usar o seu.
-4. Clique em Instalar. A conversão levou cerca de 21 minutos em um Ryzen 5 2600.
+1. Baixe o **inFamous 1 Beta 2 Setup.exe** em [Releases](../../releases) e abra.
+2. Escolha a sua cópia: a pasta que contém PS3_GAME, o EBOOT.BIN, a imagem de disco (.iso) ou o pacote da PSN (.pkg).
+3. Clique em **Instalar** e, no fim, em **Jogar**. Se a instalação parar no meio, abra de novo: ela continua.
 
 O Windows pode avisar que o autor é desconhecido, porque o programa não tem assinatura digital.
-SHA-256 do Setup: `b1cb38300b8aa9131e9fdd60be8988f1b92225e9f058ac1b4a856b7f7f9572c5`
+No jogo: **F2** (ou segurar **L3+R3** ou **SELECT+START**) abre o menu, **F1** mostra o contador de fps, **Alt+Enter** troca a tela cheia.
 
-## Desempenho
-Ryzen 5 2600, RTX 3050 de 8 GB, 16 GB de RAM, com o OBS gravando e sem geração de quadros:
+**Saves da Beta 1:** no launcher, clique em **Importar saves...** e escolha a pasta da Beta 1.
 
-| | Resolução | Média | Variação |
-|---|---|---|---|
-| Este port (preset Nativo) | 1080p | 49 fps | 40 a 62 |
-| RPCS3 | 720p | 37 fps | 32 a 45 |
+**Já tem a Beta 1?** Ela não se atualiza sozinha. Instale a Beta 2 em outra pasta e importe os saves.
 
-São 17 segundos a partir da mesma esquina, em duas gravações separadas: o caminho não é idêntico.
+A instalação levou cerca de 9 minutos em um Ryzen 5 2600. O jogo precisa de Windows de 64 bits, processador com AVX2, placa de vídeo com Vulkan 1.3 e cerca de 10 GB livres.
 
 ## Problemas conhecidos
-- Quedas de fps em lugares com muita gente. Quem limita costuma ser o processador.
-- O som pode falhar quando o processador está no limite.
-- DLSS e FSR abaixo de 100% podem deixar os personagens com defeitos. O preset Nativo é o mais limpo.
-- Testado em um único PC. Instalar a partir de ISO ainda não foi testado.
+- Testado em um único PC, com o disco europeu (BCES00609). Instalar a partir de ISO ou PKG ainda não foi testado nesta versão.
+- A história não foi jogada do começo ao fim. Seis missões, do início à batalha final, foram abertas e jogadas por alguns segundos cada.
+- Geração de quadros testada só em placa NVIDIA.
 
-Achou um erro? Abra uma [issue](../../issues) com o seu processador, placa de vídeo, preset e o que aconteceu.
+Achou um erro? Abra uma [issue](../../issues) e anexe a pasta `user\logs` em um zip.
 
-## Código fonte: compile você mesmo
-Ficou com medo de vírus? O código está todo aqui, e dá para montar o seu próprio Setup:
-
-1. Instale o [Python 3.10+](https://www.python.org/downloads/), o [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/pt-br/downloads/) com C++, o [CMake](https://cmake.org/download/), o [Ninja](https://github.com/ninja-build/ninja/releases) e o [LLVM 23](https://github.com/llvm/llvm-project/releases).
-2. Baixe este repositório (**Code > Download ZIP**) e extraia.
-3. Na pasta, rode `python compilar.py`.
-
-O Setup sai na pasta `saida`. O script baixa o resto (SDL2, glslang, DLSS, FSR 3, Python e a ferramenta que abre os arquivos do PS3, do port de inFAMOUS 2) dos sites oficiais e confere cada download por SHA-256. O seu arquivo não fica idêntico, byte a byte, ao publicado, porque a compilação grava datas e versões das ferramentas.
-
-| Pasta | O que é |
-|---|---|
-| `engine` | o motor: vídeo, som, controle e menu |
-| `base/infamous1`, `patches`, `port_src`, `cheats` | a parte específica do inFAMOUS 1 |
-| `tools` | a conversão do jogo |
-| `tools/inf1_beta` | o launcher e o instalador |
-| `perfil` | perfis de otimização do compilador |
-
-O código do jogo não está aqui: ele é convertido no seu PC, a partir da sua cópia.
+## Código fonte
+O código está todo aqui. O motor fica em `engine`, a parte do inFAMOUS 1 em `port`, `natives` e `titles`, a conversão em `tools`, e o launcher em `tools/inf1_launcher`.
+O caminho para compilar tudo no seu PC é o do projeto original: `Setup.cmd -FromSource` (veja [docs/README-SamiEnazi.md](docs/README-SamiEnazi.md)). Ele não foi testado de novo nesta versão.
+O código da Beta 1 continua no [histórico](../../tree/1e5a89b).
 
 ## Créditos
-- Base: [port de inFAMOUS 2 para PC](https://github.com/SamiEnazi/infamous2-port), de Sami Enazi e colaboradores (MIT)
-- Motor: ps3recomp, de Ned Heller / sp00nznet e colaboradores (MIT), com partes do fork de Drakfix (MIT)
-- Adaptação para o inFAMOUS 1: Matheus Walysson
+- Base do port: [infamous-port](https://github.com/SamiEnazi/infamous-port), de SamiEnazi e colaboradores (MIT). O leia-me original está em [docs/README-SamiEnazi.md](docs/README-SamiEnazi.md).
+- Motor: ps3recomp, de Ned Heller / sp00nznet e colaboradores (MIT)
+- Beta 2 (launcher, menu, geração de quadros, português): Matheus Walysson
 - NVIDIA DLSS e AMD FidelityFX, cada um com a sua licença, incluída no pacote
-
 
 Projeto de fã, sem ligação com a Sony ou a Sucker Punch. O nome e o logotipo inFAMOUS são dos seus donos.
 
 ## English
-Native PC port of inFAMOUS 1 (PS3), no emulator. **The game is not included**: you need your own European copy (tested with BCES00609).
-Download the Setup from [Releases](../../releases), choose your game folder or decrypted ISO, and it converts the game on your PC (about 21 minutes on a Ryzen 5 2600). The PS3 firmware is downloaded from Sony.
-Needs 64-bit Windows 10/11, an AVX2 processor, a Vulkan 1.3 graphics card, 8 GB of RAM and 10 GB free. In game, press F2 or hold L3 + R3 for the menu.
-Known issues: fps drops in crowds, possible audio glitches when the CPU is maxed out, character artifacts with DLSS/FSR below 100%. Tested on one PC only; ISO install is untested.
-**Build it yourself:** install Python 3.10+, Visual Studio 2022 Build Tools (C++), CMake, Ninja and LLVM 23, then run `python compilar.py`. The Setup is written to `saida`.
-Based on the [inFAMOUS 2 PC port](https://github.com/SamiEnazi/infamous2-port) by Sami Enazi and ps3recomp by Ned Heller (MIT). Not affiliated with Sony or Sucker Punch.
+Native PC port of the first inFAMOUS (PS3), no emulator, by Matheus Walysson, based on [SamiEnazi's infamous-port](https://github.com/SamiEnazi/infamous-port) (MIT). **The game is not included**: you need your own PS3 copy.
+New in Beta 2: SamiEnazi's faster base, the Beta 1 launcher and F2 menu on top of it, optional AMD FSR 3 frame generation, and automatic updates from this page (checked by SHA-256; can be turned off in the launcher).
+Open "inFamous 1 Beta 2 Setup.exe", choose your copy, click Install. Tested on one PC only, with the European disc.

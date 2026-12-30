@@ -49,7 +49,10 @@
  */
 #include "rsx_split.h"
 #include "rsx_dispatch.h"
+#include "pc_draws.h"   /* (pc_draws) the draws the engine holds back */
 #include "rsx_tc.h"
+#include "rec_time.h"
+#include "../../include/ps3emu/ps3_pcr.h"   /* (native/gfx) pcr_imm */
 
 #include <stddef.h>
 #include <stdio.h>
@@ -79,6 +82,7 @@ void (*g_rsx_drain_end_hook)(void);   /* rsx_split.h */
 #endif
 #include "../../runtime/platform/host_place.h"
 #include "../../include/ps3emu/ps3_ftrace.h"   /* (mainperf) PS3_FT_EXEC_IDLE */
+#include "../../include/ps3emu/ps3_framechain.h"
 #include "../../include/ps3emu/ps3_hitchcatch.h"   /* (mainperf) rsx_exec in the hitch catcher */
 #include "../../include/ps3emu/ps3_liveab.h"   /* (drawfast) PS3RECOMP_DRAWFAST flips live with PS3_LIVEAB */
 
@@ -110,12 +114,19 @@ static struct {
     u64 wl, rc, pub;             /* walker: write position, last seen consumed position, last published */
     u64 label_pos;               /* walker: the end of the last queued action */
     u32 tgen, mgen;              /* the walker's instance's generation counters */
+    u32 gacc;                    /* walker: the register groups changed since the last END (S3, below) */
+    int lforce;                  /* walker: a list's token since the last draw event (sp_flush_state) */
     u64 ticks_us;                /* rdtsc ticks per microsecond */
     /* PS3RECOMP_RSX_SPLIT_STATS: per report, walker side */
     u64 n_rec, n_blk, n_same, n_wait, wait_ticks, n_full, n_wake, n_drain;
     unsigned long long t_report;
 } s_sp;
-static u64 s_sp_dirty[RSX_DSP_DIRTY_WORDS + 1];
+/* The walker writes these words with every register and constant of the game, so they have whole cache lines of their own
+ * (the array is rounded up to them). Packed with their neighbours, the summary word lay beside s_dfab.on, which the exec
+ * thread reads at every record, and the first words beside g_rsx_wm_verify, which it reads at every state record: each of
+ * those reads had to take the line from the walker's core. For the same reason what only the walker writes (gacc, lforce)
+ * is in s_sp. */
+static __declspec(align(64)) u64 s_sp_dirty[(RSX_DSP_DIRTY_WORDS + 1u + 7u) & ~7u];
 /* (S3, budget) PS3RECOMP_RSX_WALKER_MASK (default on; PS3RECOMP_DRAWFAST bit 1024 in the in-run A/B): the delta
  * engine's register groups (rsx_draw_delta.inc, s_dl_rg) of every register whose value changed, found here where the
  * walker compares each written block with what the engine's instance holds anyway (sp_flush_state), and handed over
@@ -124,7 +135,6 @@ static u64 s_sp_dirty[RSX_DSP_DIRTY_WORDS + 1];
 const u8* rsx_draw_engine_dl_groups(const u8** blocks);   /* rsx_draw_delta.inc: per register / per block, NULL before init */
 static const u8* s_sp_grp;                 /* walker: the register group map */
 static const u8* s_sp_grpb;                /* ... per 64-byte block */
-static u32 s_sp_gacc;                      /* walker: the groups changed since the last END */
 volatile u32 g_rsx_split_wmask;            /* exec thread: groups handed over since the delta engine took them */
 volatile u32 g_rsx_split_wend;             /* exec thread: 1 while an END from the ring runs (its mask is in) */
 int g_rsx_wm_verify;                       /* PS3RECOMP_RSX_WALKER_MASK_VERIFY=1 (read by the engine's dl_init): the
@@ -147,8 +157,29 @@ static __declspec(align(64)) volatile LONG64 s_sp_await_tgt;
 static int s_sp_wake_tgt = -1;
 /* (mainperf) PS3RECOMP_RSX_SPLIT_STATS=1: the exec thread's time by what it did, rdtsc ticks
  * (0 spin idle, 1 asleep, 2 state blocks, 3 END = the draw, 4 other events, 5 actions/limits) */
-static volatile u64 s_sp_bt[6];
+static volatile u64 s_sp_bt[8];   /* (gfx2) + 6 native lists, 7 flips (5: other actions / limits) */
 static int s_sp_bt_on = -1;
+#ifdef _WIN32
+/* the same time by what is done in it (rec_time.h), a picture: after a flip, every five seconds. This thread's own */
+static void sp_rec_time(void)
+{
+    static const char* const what[RT_KINDS] = { "waiting", "state blocks", "clears and other events", "walker actions", "flips", "draw lists, walking them",
+        "lists compiled", "a list's draw found and collected", "collected draws sorted and grouped", "groups as data", "group draws the whole way",
+        "the backend's full record of a draw", "engine draws", "their textures", "their pipelines", "their vertices", "materials and meshes captured", "city" };
+    static u64 t0, frames;
+    const u64 now = __rdtsc();
+    frames++;
+    if (!t0) { t0 = now; frames = 0; }
+    if (now - t0 < s_sp.ticks_us * 5000000ull || !frames) return;
+    char b[1600]; int p = 0;
+    const double f = (double)frames, us = (double)s_sp.ticks_us;
+    for (int i = 0; i < RT_KINDS && p < (int)sizeof b - 96; i++)
+        p += snprintf(b + p, sizeof b - (size_t)p, "%s %s %.1f (%.1f times)", i ? "," : "", what[i], (double)g_rec_time.ticks[i] / us / f, (double)g_rec_time.n[i] / f);
+    fprintf(stderr, "[rsx split] the draw thread, us a picture (%.0f pictures):%s\n", f, b);
+    memset(g_rec_time.ticks, 0, sizeof g_rec_time.ticks); memset(g_rec_time.n, 0, sizeof g_rec_time.n);
+    t0 = now; frames = 0;
+}
+#endif
 
 extern u32 g_rsx_dsp_tex_gen, g_rsx_dsp_misc_gen;
 extern void (*g_rsx_dsp_limit_hook)(int what, u32 n);
@@ -286,7 +317,7 @@ static void sp_publish(void)
     if (s_sp.pub == s_sp.wl) return;
     s_sp.pub = s_sp.wl;
     InterlockedExchange64(&s_sp_w, (LONG64)s_sp.wl);    /* full barrier: published before the flag is read */
-    if (s_sp_bsleep) { s_sp.n_wake++; WakeByAddressSingle((PVOID)&s_sp_w); }
+    if (s_sp_bsleep) { s_sp.n_wake++; ps3_fc_ring(PS3_FC_RECORD); WakeByAddressSingle((PVOID)&s_sp_w); }
 }
 
 /* Until the exec thread has consumed everything before `target`. */
@@ -299,11 +330,13 @@ static void sp_wait_r(u64 target)
     const u64 fwb = target - r;
     const u64 t0 = __rdtsc(), spin = s_sp.ticks_us * 20u;
     rsx_diag_wait("sp_wait_r: the split ring (rsx_exec runs the queue)");
+    ps3_fc_begin_awake(PS3_FC_RECORD, 1);
     for (;;) {
         r = sp_load_r();
         if (r >= target) break;
         if (__rdtsc() - t0 < spin) { _mm_pause(); continue; }
         if (s_sp_wake_tgt < 0) s_sp_wake_tgt = rsx_tc(TC_SPWAKE);
+        ps3_fc_sleeps();
         InterlockedExchange64(&s_sp_await_tgt, s_sp_wake_tgt ? (LONG64)target : 0);
         InterlockedExchange(&s_sp_await, 1);
         r = sp_load_r();
@@ -314,6 +347,7 @@ static void sp_wait_r(u64 target)
         InterlockedExchange(&s_sp_await, 0);
     }
     rsx_diag_wait(NULL);
+    ps3_fc_end();
     if (fw0) ps3_ft_span(PS3_FT_SP_WAIT, 0, 0, fwb > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)fwb, fw0, ps3_ft_now());
     { const u64 dt = __rdtsc() - t0;
       s_sp.wait_ticks += dt;
@@ -358,14 +392,13 @@ static inline int sp_blk_same(const u8* a, const u8* b)
              (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]));
 }
 
-/* (pcr, 2026-11-29) PS3_PC_SPLIT_LISTSYNC (below): from a native list's token to the walker's next draw event,
+/* (pcr, 2026-11-29) s_sp.lforce, PS3_PC_SPLIT_LISTSYNC (below): from a native list's token to the walker's next draw event,
  * every dirty block is sent, also one whose bytes equal s_sp.sent. s_sp.sent is what the walker last SENT, but the
  * list changed the engine's instance on the draw thread since: the token block's final-state replay sets the
  * walker to the list's values and the command stream then often sets some of them back (a texture unit, the
  * per-object constants, 0x0334 / 0x0354) before the next flush -- the block then equals s_sp.sent and was not sent,
  * so the engine's instance kept the list's values (PS3_PC_SPLIT_LISTCHK: ~28% of the lists began on such a
  * state; Cole's body gone, dark characters). Every block the list wrote is dirty here (the replay names them all). */
-static int s_sp_lforce;                   /* walker: a list's token since the last draw event */
 
 /* The blocks written since the last flush whose bytes the engine's instance
  * does not hold yet. */
@@ -392,11 +425,11 @@ static void sp_flush_state(void)
             if (id >= RSX_DSP_BLK_COUNT) continue;
             const u8* src = cur + (size_t)id * RSX_DSP_BLK_BYTES;
             u8* have = s_sp.sent + (size_t)id * RSX_DSP_BLK_BYTES;
-            if (!s_sp_lforce && sp_blk_same(src, have)) { s_sp.n_same++; continue; }
+            if (!s_sp.lforce && sp_blk_same(src, have)) { s_sp.n_same++; continue; }
             if (s_sp_grpb && id < 128u && s_sp_grpb[id]) {   /* (S3) the changed registers' groups (the class: 128 blocks) */
                 const u32* x = (const u32*)(const void*)src; const u32* y = (const u32*)(const void*)have;
                 const u8* gm = s_sp_grp + (size_t)id * 16u;
-                for (u32 i = 0; i < 16u; i++) if (x[i] != y[i]) s_sp_gacc |= gm[i];
+                for (u32 i = 0; i < 16u; i++) if (x[i] != y[i]) s_sp.gacc |= gm[i];
             }
             memcpy(have, src, RSX_DSP_BLK_BYTES);
             b[n].id = id; b[n].pad = 0;
@@ -415,13 +448,13 @@ static void sp_flush_state(void)
 static void sp_event(u32 kind, u32 a, u32 b, const u8* data, u32 bytes)
 {
     sp_flush_state();
-    s_sp_lforce = 0;                  /* (pcr) the state the walker sent is the engine's again */
+    s_sp.lforce = 0;                  /* (pcr) the state the walker sent is the engine's again */
     sp_event_rec* e = (sp_event_rec*)sp_alloc((u32)sizeof(sp_event_rec) + bytes);
     e->h.type = SP_EVENT; e->h.kind = (u16)kind;
     e->a = a; e->b = b;
     if (kind == EV_END) {                         /* (S3) the groups changed since the last END */
-        e->b = s_sp_grp ? (s_sp_gacc | 0x80000000u) : 0u;
-        s_sp_gacc = 0;
+        e->b = s_sp_grp ? (s_sp.gacc | 0x80000000u) : 0u;
+        s_sp.gacc = 0;
     }
     const rsx_dispatch* r = s_sp.a;
     e->s.current_primitive = r->current_primitive;
@@ -463,17 +496,12 @@ static void rec_limit(int what, u32 n)
 /* ---- the exec thread ---------------------------------------------------- */
 
 static int s_sp_wm_on = -1;
-/* (out of line: with ThinLTO, LLVM 23 failed on the whole function, "Missing .seh_endepilogue") */
-static __attribute__((noinline, cold)) int sp_wm_read(void)
-{
-    const char* e = getenv("PS3RECOMP_RSX_WALKER_MASK");
-    return s_sp_wm_on = !(e && *e == '0');
-}
 int rsx_split_wmask_on(void)              /* (S3) read on the exec thread only */
 {
     const int lab = g_ps3_lab[PS3_LAB_DRAWFAST];
     if (__builtin_expect(lab >= 0, 0)) return (lab & 1024) != 0;
-    return __builtin_expect(s_sp_wm_on < 0, 0) ? sp_wm_read() : s_sp_wm_on;
+    if (__builtin_expect(s_sp_wm_on < 0, 0)) { const char* e = getenv("PS3RECOMP_RSX_WALKER_MASK"); s_sp_wm_on = !(e && *e == '0'); }
+    return s_sp_wm_on;
 }
 
 /* (pcr, 2026-11-29) PS3_PC_SPLIT_LISTSYNC (default 1; 0 = as before): native lists and the walker's mask.
@@ -536,6 +564,12 @@ static void sp_listchk(const rsx_dispatch* e, const u8* w, u32 id)
                 (unsigned long long)s_lchk_n[0], (unsigned long long)s_lchk_n[1], (unsigned long long)s_lchk_n[2]);
 }
 
+/* (pc_draws) labels only (NV406E release, NV4097 0x1D6C..0x1D74: a word the game's CPU side reads) */
+static inline int sp_act_ends_batch(const sp_act_rec* r)
+{
+    const u32 m = r->a & 0x1FFCu;
+    return r->h.kind != RSX_SPLIT_ACT_SEMA && !(r->h.kind == RSX_SPLIT_ACT_WORD && !(r->a >> 13) && m >= 0x1D6Cu && m <= 0x1D74u);
+}
 static void sp_exec(const u8* p, rsx_dispatch* e)
 {
     const sp_hdr* h = (const sp_hdr*)p;
@@ -665,9 +699,12 @@ static void dfab_frame(void)
             (unsigned long long)s_dfab.nf[1], ns[1] - ns[0], ms[1] - ms[0], fps[0] > 0 ? 100.0 * (fps[1] / fps[0] - 1.0) : 0.0);
 }
 
+static void wake_reader(void) { ps3_fc_ring(PS3_FC_READER); WakeByAddressSingle((PVOID)&s_sp_r); }
+
 static DWORD WINAPI sp_exec_thread(LPVOID arg)
 {
     (void)arg;
+    ps3_fc_here(PS3_FC_RECORD);
     /* the draw engine's thread: the RSX role (PS3_CPU_PLACE / PS3_HIGHQOS / PS3_PLACE_PRIO) */
     ps3_host_place_self_once(PS3_PLACE_RSX);
     rsx_diag_thread_here(RSX_DIAG_EXEC);       /* (rsx-par2) PS3_STALL_MS sees this thread */
@@ -681,11 +718,16 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
     const u8* const ring = s_sp.ring;
     u64 r = (u64)s_sp_r;
     const u64 spin = s_sp.ticks_us * 30u;
+    const u64 pcd_wait = s_sp.ticks_us * 10u;   /* (pc_draws) how long an open batch waits for the next record */
+    g_pcd_hold = 1;
     s_sp_wake_tgt = rsx_tc(TC_SPWAKE);
     if (s_sp_bt_on < 0) s_sp_bt_on = getenv("PS3RECOMP_RSX_SPLIT_STATS") ? 1 : 0;
     dfab_init();
     const int bt = s_sp_bt_on;                  /* the per-record buckets (two rdtsc a record) */
     const int bti = bt || s_dfab.on;            /* (drawfast) the idle time only: the in-run A/B needs no more */
+#ifdef _WIN32
+    if (bt) { g_rec_time.cur = RT_WAIT; g_rec_time.t = __rdtsc(); g_rec_time.tid = GetCurrentThreadId(); }
+#endif
     int publite;
     { const char* pl = getenv("PS3RECOMP_RSX_PUB_LITE"); publite = !(pl && *pl == '0');
       fprintf(stderr, "[rsx split] per-draw publish: %s (PS3RECOMP_RSX_PUB_LITE)\n",
@@ -694,6 +736,7 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
         u64 w = (u64)__atomic_load_n(&s_sp_w, __ATOMIC_ACQUIRE);
         if (w == r) {                             /* idle: spin a little, then sleep until published */
             const u64 t0 = __rdtsc();
+            ps3_fc_begin_awake(PS3_FC_READER, 1);
             while (w == r && __rdtsc() - t0 < spin) {
                 _mm_pause();
                 w = (u64)__atomic_load_n(&s_sp_w, __ATOMIC_ACQUIRE);
@@ -703,6 +746,7 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
             if (w == r) {
                 const u64 t1 = bti ? __rdtsc() : 0;
                 rsx_diag_wait("idle: no records");
+                ps3_fc_sleeps();
                 InterlockedExchange(&s_sp_bsleep, 1);
                 w = (u64)__atomic_load_n(&s_sp_w, __ATOMIC_ACQUIRE);
                 if (w == r) {
@@ -711,17 +755,31 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
                 }
                 InterlockedExchange(&s_sp_bsleep, 0);
                 rsx_diag_wait(NULL);
+                ps3_fc_end();
                 if (bti) s_sp_bt[1] += __rdtsc() - t1;
                 if (fi0) ps3_ft_span(PS3_FT_EXEC_IDLE, 0, 1, 0, fi0, ps3_ft_now());
                 continue;
             }
+            ps3_fc_end();
         }
         while (r != w) {
             const u8* p = ring + (r & (SP_RING - 1u));
             const sp_hdr h = *(const sp_hdr*)p;
             const u64 tx = bt ? __rdtsc() : 0;
-            sp_exec(p, e);
-            if (bt) s_sp_bt[h.type == SP_STATE ? 2 : h.type == SP_EVENT ? (h.kind == EV_END ? 3 : 4) : 5] += __rdtsc() - tx;
+            /* (pc_draws) a walker action other than a label ends the batch (pc_draws_exec.inc: labels need no record) */
+            if (__builtin_expect(g_pcd_n != 0, 0) && (h.type == SP_LIMIT || (h.type == SP_ACT && sp_act_ends_batch((const sp_act_rec*)p))))
+                rsx_pcd_flush(PCD_WHY_ACT);
+            if (__builtin_expect(bt, 0)) {
+                const int k = h.type == SP_STATE ? 2 : h.type == SP_EVENT ? (h.kind == EV_END ? 3 : 4) : h.type == SP_NATIVE ? 6 :
+                              (h.type == SP_ACT && h.kind == RSX_SPLIT_ACT_FLIP) ? 7 : 5;
+                {   static const u8 kind[8] = { RT_WAIT, RT_WAIT, RT_STATE, RT_EVENT, RT_EVENT, RT_ACT, RT_LIST, RT_FLIP };
+                    RT_SCOPE(kind[k]);
+                    sp_exec(p, e); }
+                s_sp_bt[k] += __rdtsc() - tx;
+#ifdef _WIN32
+                if (k == 7) sp_rec_time();
+#endif
+            } else sp_exec(p, e);
             r += h.size;
             if (__builtin_expect(s_dfab.on, 0)) {   /* (drawfast) PS3RECOMP_DRAWFAST_AB: draws, and frames by the engine's presents */
                 extern volatile u32 g_eng_present_n;
@@ -742,7 +800,7 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
                         InterlockedExchange64(&s_sp_r, (LONG64)r);
                         if (s_sp_wake_tgt <= 0 || (u64)__atomic_load_n(&s_sp_await_tgt, __ATOMIC_ACQUIRE) <= r) {
                             rsx_tc_count(TCC_WAKES, 1);
-                            WakeByAddressSingle((PVOID)&s_sp_r);
+                            wake_reader();
                         }
                     }
                 } else if (s_sp_wake_tgt > 0) {
@@ -751,16 +809,31 @@ static DWORD WINAPI sp_exec_thread(LPVOID arg)
                     InterlockedExchange64(&s_sp_r, (LONG64)r);
                     if (s_sp_await && (u64)__atomic_load_n(&s_sp_await_tgt, __ATOMIC_ACQUIRE) <= r) {
                         rsx_tc_count(TCC_WAKES, 1);
-                        WakeByAddressSingle((PVOID)&s_sp_r);
+                        wake_reader();
                     }
                 } else {
                     __atomic_store_n(&s_sp_r, (LONG64)r, __ATOMIC_RELEASE);
-                    if (s_sp_await) { rsx_tc_count(TCC_WAKES, 1); WakeByAddressSingle((PVOID)&s_sp_r); }
+                    if (s_sp_await) { rsx_tc_count(TCC_WAKES, 1); wake_reader(); }
                 }
             }
         }
+        /* (pc_draws) native draws collected and not recorded: the position is not published before they are (the walker
+         * may touch the backend once it has caught up). More records right behind: the batch goes on; none for a moment,
+         * the walker waiting, or a quarter of the ring held back: recorded now */
+        if (__builtin_expect(g_pcd_n != 0, 0)) {
+            const u64 t0 = __rdtsc();
+            u64 w2 = r;
+            while (!__atomic_load_n(&s_sp_await, __ATOMIC_RELAXED) && __rdtsc() - t0 < pcd_wait) {
+                w2 = (u64)__atomic_load_n(&s_sp_w, __ATOMIC_ACQUIRE);
+                if (w2 != r) break;
+                _mm_pause();
+            }
+            if (bti) s_sp_bt[0] += __rdtsc() - t0;
+            if (w2 != r && r - (u64)s_sp_r < SP_RING / 4u) continue;
+            rsx_pcd_flush(PCD_WHY_IDLE);
+        }
         InterlockedExchange64(&s_sp_r, (LONG64)r);   /* full barrier: before the walker's flag is read */
-        if (s_sp_await) { rsx_tc_count(TCC_WAKES, 1); WakeByAddressSingle((PVOID)&s_sp_r); }
+        if (s_sp_await) { rsx_tc_count(TCC_WAKES, 1); wake_reader(); }
     }
     return 0;
 }
@@ -829,13 +902,10 @@ static int sp_init(void)
         s_sp.a->mgen = &s_sp.mgen;
         s_sp.a->limit_hook = rec_limit;
     }
-    {   /* rdtsc ticks per microsecond, over 2 ms */
-        LARGE_INTEGER f, a, b;
-        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
-        const u64 c0 = __rdtsc();
-        do { QueryPerformanceCounter(&b); } while ((b.QuadPart - a.QuadPart) * 500 < f.QuadPart);
-        const double us = (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)f.QuadPart;
-        s_sp.ticks_us = (u64)((double)(__rdtsc() - c0) / us);
+    {   /* rdtsc ticks per microsecond: (specs, 2026-12-07) from what the CPU / OS report (host_place.c), no longer
+         * timed for 2 ms here -- a preemption in that window made the 20 / 30 us spins up to ~50% off */
+        extern double ps3_host_tsc_per_us(void);
+        s_sp.ticks_us = (u64)(ps3_host_tsc_per_us() + 0.5);
         if (!s_sp.ticks_us) s_sp.ticks_us = 3000;
     }
     s_sp_w = s_sp_r = 0;
@@ -882,10 +952,11 @@ static void sp_stats(void)
             s_sp.n_wait / sec, (double)s_sp.wait_ticks / (double)s_sp.ticks_us / 1000.0 / sec,
             s_sp.n_full / sec, s_sp.n_wake / sec);
     {   /* (mainperf) the exec thread's side, ms per s */
-        double v[6];
-        for (int i = 0; i < 6; i++) { const u64 x = s_sp_bt[i]; s_sp_bt[i] -= x; v[i] = (double)x / (double)s_sp.ticks_us / 1000.0 / sec; }
+        double v[8];
+        for (int i = 0; i < 8; i++) { const u64 x = s_sp_bt[i]; s_sp_bt[i] -= x; v[i] = (double)x / (double)s_sp.ticks_us / 1000.0 / sec; }
         fprintf(stderr, "[rsx split] exec ms per s: spin-idle %.1f, asleep %.1f, state blocks %.1f, draws (END) %.1f, "
-                        "other events %.1f, actions %.1f\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+                        "other events %.1f, actions %.1f (native lists %.1f, flips %.1f, other %.1f)\n", v[0], v[1], v[2], v[3], v[4],
+                v[5] + v[6] + v[7], v[6], v[7], v[5]);
     }
     s_sp.n_drain = s_sp.n_rec = s_sp.n_blk = s_sp.n_same = s_sp.n_wait = s_sp.wait_ticks = s_sp.n_full = s_sp.n_wake = 0;
     s_sp.t_report = now;
@@ -922,6 +993,54 @@ void rsx_split_method(u32 method, u32 arg)
     const u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
     rsx_dispatch_method(s_sp.a, m, arg);
 }
+
+/* (native/gfx) an inline native block (rsx_pcr_lists.c rsx_pcr_inline_run): after its SP_NATIVE record, the walker's own
+ * instance takes the block's state too -- what a job-204 list's final-state words do -- so the PS3 words after the
+ * block (and the next blocks' tokens) find the registers, constants and index array the block left. Draw methods are
+ * not run here (the list draws them on the exec thread); the index array of a PCR_OP_DRAW is. */
+static inline int sp_drawish(u32 m)
+{
+    return m == 0x1808u || m == 0x1814u || m == 0x1818u || m == 0x1824u || m == 0x1D94u || m == 0x1800u;
+}
+int rsx_pcr_vprog_apply(rsx_dispatch* e, const u32* w, u32 n);   /* rsx_pcr_lists.c */
+const pcr_imm* rsx_pcr_imm_at(const u32* w, u32 n);
+void rsx_split_apply_ops(const u32* w, u32 n)
+{
+    rsx_dispatch* a = s_sp.a;
+    if (!a) return;
+    const u32* end = w + n;
+    while (w < end) {
+        const u32 h = *w++, op = h >> 24, k = h & 0xFFFFFFu;
+        if (w + k > end) break;
+        if (op == 1u) {                                   /* PCR_OP_REGS */
+            const u32 c = k ? w[0] : 0u;
+            for (u32 i = 0; i < c && 2u + 2u * i < k; i++) {
+                const u32 m = w[1 + 2 * i] & 0x1FFCu;
+                if (!sp_drawish(m)) rsx_dispatch_method(a, m, w[2 + 2 * i]);
+            }
+        } else if (op == 2u) {                            /* PCR_OP_CONST */
+            if (k >= 2u && w[1] <= RSX_DSP_NUM_CONSTANTS && 2u + 4u * w[1] <= k) rsx_dispatch_const_rows(a, w[0], w[1], w + 2);
+        } else if (op == 3u) {                            /* PCR_OP_DRAW: its index array stays set */
+            if (k >= 3u) { rsx_dispatch_method(a, 0x181Cu, w[0]); rsx_dispatch_method(a, 0x1820u, w[1]); }
+        } else if (op == 6u) {                            /* PCR_OP_VPROG: the walker's program memory too */
+            rsx_pcr_vprog_apply(a, w, k);
+        } else if (op == 8u) {                            /* PCR_OP_IMM: its attribute words leave current values */
+            const pcr_imm* p = rsx_pcr_imm_at(w, k);
+            if (p) { const u32* pp = PCR_IMM_PAIRS(p);
+                     for (u32 i = 0; i < p->npairs; i++) if (!sp_drawish(pp[2 * i])) rsx_dispatch_method(a, pp[2 * i], pp[2 * i + 1]); }
+        } else if (op == 7u) {                            /* PCR_OP_DRAWX: its index array, or the cache invalidates */
+            if (k >= 5u && w[2]) {
+                if (w[4] != ~0u) { rsx_dispatch_method(a, 0x181Cu, w[3]); rsx_dispatch_method(a, 0x1820u, w[4]); }
+                else for (int i = 0; i < 3; i++) rsx_dispatch_method(a, 0x1714u, 0u);
+            }
+        } else if (op == 0xFFu) break;
+        w += k;
+    }
+}
+/* the walker's instance is between a BEGIN and its END (a block met there is replayed as PS3 methods instead) */
+int rsx_split_in_begin(void) { return s_sp.a && s_sp.a->in_begin_end; }
+/* (native/gfx) the walker's instance: op blocks are applied to it (rsx_pcr_lists.c pcr_ops_walk) */
+rsx_dispatch* rsx_split_instance(void) { return s_sp.a; }
 
 /* (track C) PS3_RSX_LBLWAIT: which label an action writes (gcm_split_run's cases) */
 static void sp_lbl_note(u32 kind, u32 a)
@@ -977,7 +1096,7 @@ void rsx_split_native(u32 id)
     r->s.const_gen = a->const_gen; r->s.pad = g_rsx_tc_src; r->dg = 0;
     sp_commit((const u8*)r);
     sp_publish();
-    if (sp_lsync_on()) s_sp_lforce = 1;   /* the list changes the engine's instance: s_sp.sent is not it until the next event */
+    if (sp_lsync_on()) s_sp.lforce = 1;   /* the list changes the engine's instance: s_sp.sent is not it until the next event */
 }
 
 void rsx_split_wait_labels(void)
@@ -1046,6 +1165,9 @@ void rsx_pcr_exec_list(rsx_dispatch* e, u32 id);
 rsx_dispatch* rsx_draw_engine_dsp(void);
 void rsx_pcr_exec_list_here(u32 id);
 void rsx_split_native(u32 id) { rsx_pcr_exec_list_here(id); }
+void rsx_split_apply_ops(const u32* w, u32 n) { (void)w; (void)n; }
+int rsx_split_in_begin(void) { return 0; }
+rsx_dispatch* rsx_split_instance(void) { return NULL; }
 void rsx_split_wait_labels(void) {}
 void rsx_split_wait_label(u32 la) { (void)la; }
 int  rsx_split_idle(void) { return 1; }

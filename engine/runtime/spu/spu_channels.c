@@ -26,6 +26,7 @@
 #include "ps3emu/ps3_ftrace.h"
 #include "ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
 #include "ps3emu/ps3_limits.h"    /* PS3RECOMP_LIMITS: runtime gauges */
+#include "ps3emu/ps3_title.h"     /* PS3_TITLE_INF2: the defaults that differ */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,9 +43,100 @@
 #include <mach-o/dyld.h>
 #endif
 #include "../platform/win32_compat.h"
+#include "spu_dm1_diag.h"   /* (dm1) -DDM1_DIAG only: command counts by job / kind / caller */
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef DM1_DIAG
+#include <dlfcn.h>
+#include <pthread.h>
+/* (dm1, diag build only) see spu_dm1_diag.h. One slot of counters per host thread (one writer each, plain adds; the
+ * printer reads them racily: diagnostics). */
+#define DM1_SLOTS 48
+int g_dm1_on = -1;
+SPU_THREAD_LOCAL int t_dm1_mod;
+static SPU_THREAD_LOCAL int t_dm1_slot = -1;
+static int s_dm1_nslot;
+static char s_dm1_grp[DM1_SLOTS];
+static uint64_t s_dm1_c[DM1_SLOTS][256][DK_N];
+static struct { void* ra; uint64_t n; } s_dm1_ra[DM1_SLOTS][DMF_N][256];
+static const char* const s_dm1_kn[DK_N] = { "cmdf_get", "cmdf_put", "cmdf_slow", "sync_get", "w_cmd_fast", "w_param",
+    "w_tagupd", "w_atomic", "w_cmd_other", "w_otherch", "tagupd_fast", "rdch", "getllar", "putllc_ok", "putllc_fail",
+    "putlluc", "list", "gets", "get_bytes", "puts", "put_bytes", "coh_test", "notify_exc", "notify", "notify_ppu",
+    "ll_lock", "ovl_full", "prc_slots", "prc_valid", "ns_ctx", "ns_nonnull", "ns_valid", "ib", "ib_getpc" };
+static const char* const s_dm1_fn[DMF_N] = { "spu_wrch", "spu_rdch", "spu_wrch_cmd_fast", "spu_wrch_tagupd_fast",
+    "spu_coh_notify_write_from_ppu", "spu_lockline_lock_mask", "spu_indirect_branch(mod<<20|pc)" };
+static __attribute__((noinline, cold)) int dm1_slot_init(void)
+{
+    if (g_dm1_on < 0) { const char* e = getenv("PS3_DM1_COUNT"); g_dm1_on = e && e[0] == '1'; }
+    const int s = __atomic_fetch_add(&s_dm1_nslot, 1, __ATOMIC_RELAXED);
+    if (s >= DM1_SLOTS) { t_dm1_slot = DM1_SLOTS - 1; return t_dm1_slot; }
+    char nm[16] = "";
+    pthread_getname_np(pthread_self(), nm, sizeof nm);
+    s_dm1_grp[s] = !strncmp(nm, "ps3-spuj", 8) ? 'p' : !strcmp(nm, "Infamous2Recomp") ? 'm' : 'o';
+    t_dm1_slot = s;
+    return s;
+}
+void dm1_count_slow(int k, uint32_t n)
+{
+    int s = t_dm1_slot; if (s < 0) s = dm1_slot_init();
+    s_dm1_c[s][t_dm1_mod & 255][k] += n;
+}
+void dm1_ra_slow(int fn, void* ra)
+{
+    int s = t_dm1_slot; if (s < 0) s = dm1_slot_init();
+    unsigned h = (unsigned)(((uintptr_t)ra * 0x9E3779B97F4A7C15ull) >> 56);
+    for (int i = 0; i < 256; i++, h = (h + 1) & 255u) {
+        if (s_dm1_ra[s][fn][h].ra == ra) { s_dm1_ra[s][fn][h].n++; return; }
+        if (!s_dm1_ra[s][fn][h].ra) { s_dm1_ra[s][fn][h].ra = ra; s_dm1_ra[s][fn][h].n = 1; return; }
+    }
+}
+__attribute__((constructor)) static void dm1_env_init(void)
+{
+    const char* e = getenv("PS3_DM1_COUNT"); g_dm1_on = e && e[0] == '1';
+    if (g_dm1_on) fprintf(stderr, "[dm1] PS3_DM1_COUNT=1: DMA / channel counters on (diag build)\n");
+}
+void dm1_print(void)
+{
+    if (g_dm1_on <= 0) return;
+    static uint64_t sum[3][256][DK_N];
+    memset(sum, 0, sizeof sum);
+    const int ns = s_dm1_nslot < DM1_SLOTS ? s_dm1_nslot : DM1_SLOTS;
+    for (int s = 0; s < ns; s++) {
+        const int g = s_dm1_grp[s] == 'p' ? 0 : s_dm1_grp[s] == 'm' ? 1 : 2;
+        for (int m = 0; m < 256; m++) for (int k = 0; k < DK_N; k++) sum[g][m][k] += s_dm1_c[s][m][k];
+    }
+    static const char* const gn[3] = { "pool", "main", "other" };
+    for (int g = 0; g < 3; g++) for (int m = 0; m < 256; m++) {
+        int any = 0; for (int k = 0; k < DK_N; k++) any |= sum[g][m][k] != 0;
+        if (!any) continue;
+        fprintf(stderr, "[dm1] %s %d", gn[g], m);
+        for (int k = 0; k < DK_N; k++) if (sum[g][m][k]) fprintf(stderr, " %s=%llu", s_dm1_kn[k], (unsigned long long)sum[g][m][k]);
+        fputc('\n', stderr);
+    }
+    /* return addresses: merged over the slots, the 48 most frequent of each function */
+    static struct { void* ra; uint64_t n; char g; } m[4096];
+    for (int f = 0; f < DMF_N; f++) {
+        int nm = 0;
+        for (int s = 0; s < ns; s++) for (int i = 0; i < 256; i++) {
+            void* ra = s_dm1_ra[s][f][i].ra; if (!ra) continue;
+            int j = 0; for (; j < nm; j++) if (m[j].ra == ra && m[j].g == s_dm1_grp[s]) break;
+            if (j == nm) { if (nm >= 4096) continue; m[nm].ra = ra; m[nm].n = 0; m[nm].g = s_dm1_grp[s]; nm++; }
+            m[j].n += s_dm1_ra[s][f][i].n;
+        }
+        for (int r = 0; r < 48; r++) {
+            int b = -1; for (int j = 0; j < nm; j++) if (m[j].n && (b < 0 || m[j].n > m[b].n)) b = j;
+            if (b < 0) break;
+            Dl_info di; const char* fnm = "?"; uintptr_t base = 0;
+            if (dladdr(m[b].ra, &di) && di.dli_fname) { fnm = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname; base = (uintptr_t)di.dli_fbase; }
+            fprintf(stderr, "[dm1ra] %s %c %s+0x%llx %llu\n", s_dm1_fn[f], m[b].g, fnm,
+                    (unsigned long long)((uintptr_t)m[b].ra - base), (unsigned long long)m[b].n);
+            m[b].n = 0;
+        }
+    }
+}
 #endif
 
 /* The SPU decrementer ticks at the PS3 timebase, 79.8 MHz -- the same clock
@@ -374,10 +466,16 @@ PS3_MV_DEF(int, g_spu_put_rsx_exact, , = 0)
 /* (edgevp) spu_dma.h spu_edge_viewport_scale: Edge Geometry's viewport copies
  * scaled to the render targets; set by the video backend once it knows them. */
 int g_spu_edge_vp_on = 0;
-int g_spu_edge_vp_old = 0; float g_spu_edge_vp_k = 1.0f; uint32_t g_spu_edge_vp_old_hits = 0;   /* inFAMOUS 1's form */
 float g_spu_edge_vp_sx = 1.0f, g_spu_edge_vp_sy = 1.0f;
 static int s_edge_vp_env = -1;                            /* PS3RECOMP_EDGE_VP: 1 unless "0" */
 static float s_edge_vp_bx = 1.0f, s_edge_vp_by = 1.0f;    /* the backend's raster scale */
+/* A temporal method draws every picture at another place in its pixels: a triangle between the pixel centres of one covers
+ * some of another, and dropped it is a hole there that nothing fills (fine things at a distance, seams between small
+ * triangles: grains and dots). So the test is told three times the size in each direction then: those centres hold the
+ * picture's own, and what still falls between them is under a third of a pixel. PS3RECOMP_EDGE_VP_FINE=0: as before; a
+ * picture smaller than 1280x720 is then judged by 1280x720's centres, too, not by its own. */
+static int s_edge_vp_moving, s_edge_vp_fine = -1;
+#define EDGE_VP_MOST 25.0f                                /* 1280 x 25 still fits the 16-bit edges of the viewport */
 /* [shadow] spu_dma.h g_spu_edge_shadow_k: the shadow map's scale (side 0 = off) */
 int g_spu_edge_vp_screen = 0;
 float g_spu_edge_shadow_k = 1.0f;
@@ -387,20 +485,14 @@ static float s_edge_sh_k = 1.0f;
 static uint32_t s_edge_sh_side = 0;
 static void spu_edge_vp_update(void)
 {
-    const float sx = s_edge_vp_bx, sy = s_edge_vp_by;
-    const int on = s_edge_vp_env && (sx != 1.0f || sy != 1.0f) && sx >= 1.0f && sy >= 1.0f && sx <= 8.0f && sy <= 8.0f;
+    if (s_edge_vp_fine < 0) { const char* e = getenv("PS3RECOMP_EDGE_VP_FINE"); s_edge_vp_fine = !(e && e[0] == '0'); }
+    const float k = s_edge_vp_fine && s_edge_vp_moving && s_edge_vp_bx * 3.0f <= EDGE_VP_MOST && s_edge_vp_by * 3.0f <= EDGE_VP_MOST ? 3.0f : 1.0f;
+    const float sx = s_edge_vp_bx * k, sy = s_edge_vp_by * k, least = s_edge_vp_fine ? 0.25f : 1.0f, most = s_edge_vp_fine ? EDGE_VP_MOST : 8.0f;
+    const int on = s_edge_vp_env && (sx != 1.0f || sy != 1.0f) && sx >= least && sy >= least && sx <= most && sy <= most;
     const uint32_t side = (s_edge_vp_env && s_edge_sh_k > 1.0f && s_edge_sh_k <= 8.0f) ? s_edge_sh_side : 0u;
     __atomic_store_n(&g_spu_edge_vp_on, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_spu_edge_shadow_side, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_spu_edge_vp_old, 0, __ATOMIC_RELEASE);
     g_spu_edge_vp_sx = sx; g_spu_edge_vp_sy = sy;
-    { const char* e = getenv("PS3RECOMP_EDGE_VP_GRID"); const float m = sx > sy ? sx : sy;
-      /* never coarser than 3840x2160: the upscaler modes draw small (down to 540 lines) but show many frames' pixel centres
-       * together; culled for the small picture, the face had its holes again (Balanced, Performance) */
-      float k = e && *e ? (float)atof(e) : m > 0.0f && m * 2.0f < 3.0f ? 3.0f / m : 2.0f;
-      if (!(k >= 1.0f)) k = 1.0f; if (m * k > 8.0f) k = 8.0f / m;   /* Edge takes up to 8x */
-      g_spu_edge_vp_k = k;
-      __atomic_store_n(&g_spu_edge_vp_old, s_edge_vp_env != 0 && sx >= 0.25f && sy >= 0.25f && sx <= 8.0f && sy <= 8.0f && (sx * k != 1.0f || sy * k != 1.0f), __ATOMIC_RELEASE); }
     g_spu_edge_shadow_k = s_edge_sh_k;
     __atomic_store_n(&g_spu_edge_vp_screen, on, __ATOMIC_RELEASE);
     __atomic_store_n(&g_spu_edge_shadow_side, side, __ATOMIC_RELEASE);
@@ -474,6 +566,27 @@ void spu_edge_vp_set(float sx, float sy)
     }
     s_edge_vp_bx = sx; s_edge_vp_by = sy;
     spu_edge_vp_update();
+}
+/* the picture is drawn at another place in its pixels each time (1), or not (0) */
+void spu_edge_vp_jitter(int on)
+{
+    if (s_edge_vp_moving == on) return;
+    s_edge_vp_moving = on;
+    if (s_edge_vp_env >= 0) spu_edge_vp_update();         /* (else: with the first size) */
+}
+int spu_edge_vp_scales(uint32_t w, uint32_t h, float k[2])
+{
+    if (__builtin_expect(!__atomic_load_n(&g_spu_edge_vp_on, __ATOMIC_ACQUIRE), 1)) return 0;
+    const uint32_t side = __atomic_load_n(&g_spu_edge_shadow_side, __ATOMIC_ACQUIRE);
+    if (side && w == side && h == side) {
+        __atomic_fetch_add(&g_spu_edge_shadow_hits, 1u, __ATOMIC_RELAXED);
+        k[0] = k[1] = g_spu_edge_shadow_k;
+        return 1;
+    }
+    /* what fits the screen is what the backend scales (vk_res_fits) */
+    if (!__atomic_load_n(&g_spu_edge_vp_screen, __ATOMIC_ACQUIRE) || w > 1280u || h > 720u) return 0;
+    k[0] = g_spu_edge_vp_sx; k[1] = g_spu_edge_vp_sy;
+    return 1;
 }
 /* A 128-byte reservation-line commit: top-down into RSX memory, as a PUT. */
 static inline void spu_line_copy(uint32_t ea, uint8_t* mem, const void* ls)
@@ -679,7 +792,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         halted = 1;
         g_spu_trampoline_fn = 0;
         ctx->irq_frame = 0;     /* the drain loops that held them are gone */
-        if (g_spu_jobrec_mode) spu_jobrec_unwound(ctx);   /* a recorded job's wrapper is gone too */
+        if (g_spu_jobrec_mode) spu_jobrec_unwound(ctx, 0);   /* a recorded job's wrapper is gone too */
         break;
     case 2:
         /* A one-way guest stack reset invalidates every lifted host caller.
@@ -691,7 +804,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         ctx->host_depth = 0;
         ctx->irq_frame = 0;
         g_spu_trampoline_fn = 0;
-        if (g_spu_jobrec_mode) spu_jobrec_unwound(ctx);
+        if (g_spu_jobrec_mode) spu_jobrec_unwound(ctx, 1);   /* the job goes on without its wrapper */
         spu_indirect_branch(ctx);
         SPU_DRAIN(ctx);
         break;
@@ -819,10 +932,13 @@ int spu_dma_fast_init(void)
     __atomic_store_n(&g_spu_dma_fast, on, __ATOMIC_RELAXED);
     return on;
 }
+static void spu_cmd_ok_set(void);
+static int s_cmd_ok = -1;   /* (dm1) PS3_SPU_CMD_LEAN's verdict (below); -1 = not decided yet */
 static void spu_dma_lean_set(int id, int on)
 {
     (void)id;
     __atomic_store_n(&g_spu_dma_lean, on ? 1 : 0, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s_cmd_ok, __ATOMIC_ACQUIRE) >= 0) spu_cmd_ok_set();   /* (dm1) the live toggle moves it */
 }
 static void spu_dma_lean_init(void)
 {
@@ -1188,6 +1304,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
                 gm_copy_from(ls, mem, MFC_ATOMIC_LINE);
                 memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
                 RESV_SET(ctx, ea, 1);
+                spu_coh_published(ea);
                 spu_lockline_unlock_mask(llm);
                 break;
             }
@@ -1224,6 +1341,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
          * stale, which is exactly what makes the lost-reservation event fire. */
             memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
             RESV_SET(ctx, ea, 1);
+            spu_coh_published(ea);                         /* behind the reservation, before the look at the stripe's count */
             /* A writer that took the stripe after the read either saw the
              * reservation and broke it (an event, as on hardware: it wrote
              * after this GETLLAR) or came before the publish and did not: then
@@ -1498,6 +1616,9 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic(spu_context* ctx
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int r = spu_mfc_atomic_body(ctx, cmd);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#ifdef DM1_DIAG
+    if (r) DM1_COUNT(cmd == MFC_GETLLAR_CMD ? DK_GETLLAR : cmd == MFC_PUTLLC_CMD ? (ctx->atomic_stat == 0 ? DK_PUTLLC_OK : DK_PUTLLC_FAIL) : DK_PUTLLUC, 1);
+#endif
     return r;
 }
 
@@ -1626,6 +1747,226 @@ static inline int spu_mfc_cmd_fast(spu_context* ctx, uint32_t cmd)
     if (__builtin_expect(s_fastch_fence, 0)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1;
 }
+/* (dm1) PS3_SPU_CMD_LEAN: mfc_do_transfer_lean (spu_dma.h) for the lean command path, transcribed with three changes
+ * that its decided gates allow: PS3_SPU_GET_WIDE known on (spu_get_copy_wide), no SPU_LS_WATCH (known 0), and a PUT's
+ * line test in the coherence bitmap inline (spu_coh_reserved_inl: the two loads spu_coh_is_reserved makes, without the
+ * call into spu_coherency.c). Everything else is the header's function, statement for statement. Kept as a copy so
+ * the header's function, and every caller of it, compiles as before (their PGO profiles stay). */
+extern int* const g_spu_coh_armed;
+extern unsigned char* const g_spu_coh_bitmap;
+static inline __attribute__((always_inline)) int spu_coh_reserved_inl(uint32_t a)
+{
+    if (!__atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE)) return 0;
+    const uint32_t line = a >> 7;
+    return (__atomic_load_n(&g_spu_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u;
+}
+/* spu_get_copy (spu_dma.h) with PS3_SPU_GET_WIDE on: its wide branch */
+static inline __attribute__((always_inline)) void spu_get_copy_wide(void* dst, const uint8_t* g, size_t n)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 32) {
+        uint8_t* d = (uint8_t*)dst;
+        size_t i = 0;
+        for (; ((uintptr_t)(g + i)) & 7u; i++) d[i] = gm_load8(g + i);
+        if (n >= 512 && spu_get_pf()) i = spu_get_copy_pf64(d, g, i, n);   /* (se1) PS3_SPU_GET_PREFETCH */
+        for (; i + 64 <= n; i += 64) {
+            const __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(g + i));
+            const __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(g + i + 16));
+            const __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(g + i + 32));
+            const __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(g + i + 48));
+            _mm_storeu_si128((__m128i*)(void*)(d + i), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + i + 16), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + i + 32), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + i + 48), v3);
+        }
+        for (; i + 16 <= n; i += 16)
+            _mm_storeu_si128((__m128i*)(void*)(d + i), _mm_loadu_si128((const __m128i*)(const void*)(g + i)));
+        if (i < n) gm_copy_from(d + i, g + i, n - i);
+        return;
+    }
+#endif
+    gm_copy_from(dst, g, n);
+}
+static inline __attribute__((always_inline)) int mfc_do_transfer_lean_x(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                                                         uint32_t size, uint32_t cmd)
+{
+#ifdef CP1_DIAG   /* (cp1) runtime/diag/cp1_census.c: who reads a job module's output */
+    { extern volatile int g_cp1_dma; extern void cp1_dma(spu_context*, uint32_t, uint64_t, uint32_t, uint32_t);
+      if (__builtin_expect(g_cp1_dma, 0)) cp1_dma(spu, lsa, ea, size, cmd); }
+#endif
+    /* mfc_do_transfer_raw with SPU_DMA_LAX unset: malformed transfers are rejected. */
+    if (size == 0) return 0;
+    if ((size > 0x4000) || (size >= 16 && (size & 15)) || (((lsa ^ (uint32_t)ea) & 15) != 0) ||
+        (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u)) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 8))
+            fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
+                            " cmd=0x%X lsa=0x%05X ea=0x%08X size=%u\n",
+                    spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cmd,
+                    lsa, (uint32_t)ea, size);
+        return 0;
+    }
+    if (size > MFC_MAX_DMA_SIZE)
+        return -1;
+    lsa &= SPU_LS_MASK;
+    if ((uint64_t)lsa + (uint64_t)size > (uint64_t)SPU_LS_SIZE)
+        return -1;
+    if (!mfc_ea_range_committed(ea, size)) {
+        static int s_warned = 0;
+        if (PS3_LOG_FIRST(s_warned, 32))
+            fprintf(stderr, "[spu-dma] SKIP %s img=%d pc=0x%05X lsa=0x%05X ea=0x%08X "
+                    "size=%u%s (EA not committed -- bad/garbage DMA target)\n",
+                    mfc_is_get(cmd) ? "GET" : "PUT", spu->image_id,
+                    (uint32_t)spu->pc & SPU_LS_MASK, lsa, (uint32_t)ea, size,
+                    (size <= 8 && ((uint32_t)ea & (size - 1))) ? " MISALIGNED" : "");
+        return -1;
+    }
+    uint8_t* ls_ptr = &spu->ls[lsa];
+    uint8_t* ea_ptr = vm_base + (uint32_t)ea;
+    { extern int g_cri_video_dma;
+      if (spu->image_id == 22 && mfc_is_get(cmd) && size > 0x100)
+          g_cri_video_dma = 1; }
+    if (mfc_is_get(cmd)) {
+        spu_get_copy_wide(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (dm1) PS3_SPU_GET_WIDE known on */
+        SPU_EDGE_VP_AFTER_GET(ls_ptr, size);   /* (edgevp) */
+        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+          spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+        /* no SPU_LS_WATCH (known once read): no out-of-line list call per GET */
+        /* (dm1) no SPU_LS_WATCH: known once */
+    } else if (mfc_is_put(cmd)) {
+        /* mfc_do_transfer_raw's PUT: the same copy-and-notify protocol. */
+        extern int  spu_coh_is_reserved(uint32_t);
+        extern void spu_coh_notify_write_except(uint32_t, const void*);
+        extern uint64_t spu_lockline_mask_ea(uint32_t);
+        extern uint64_t spu_lockline_mask_range(uint32_t, uint32_t);
+        extern void spu_lockline_lock_mask(uint64_t);
+        extern void spu_lockline_unlock_mask(uint64_t);
+        uint32_t a0 = (uint32_t)ea & ~127u;
+        uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
+        int span_reserved = 0;
+        for (uint32_t a = a0; ; a += 128u) {
+            if (spu_coh_reserved_inl(a)) { span_reserved = 1; break; }
+            if (a == a1) break;
+        }
+        if (span_reserved) {
+            const uint64_t llm = spu_lockline_mask_range((uint32_t)ea, size);
+            spu_lockline_lock_mask(llm);
+            spu_put_copy((uint32_t)ea, (uint8_t*)ea_ptr, ls_ptr, size);   /* (critic2) */
+            for (uint32_t a = a0; ; a += 128u) {
+                if (spu_coh_reserved_inl(a)) spu_coh_notify_write_except(a, spu);
+                if (a == a1) break;
+            }
+            spu_lockline_unlock_mask(llm);
+        } else {
+            spu_put_copy((uint32_t)ea, (uint8_t*)ea_ptr, ls_ptr, size);   /* (critic2) */
+            /* the second test has to follow the stores (coh_mark_line's process barrier orders the rest): the call into
+             * spu_coherency.c kept the compiler from moving it, the inline loads need it said */
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            for (uint32_t a = a0; ; a += 128u) {
+                if (spu_coh_reserved_inl(a)) {
+                    const uint64_t llm = spu_lockline_mask_ea(a);
+                    spu_lockline_lock_mask(llm);
+                    spu_coh_notify_write_except(a, spu);
+                    spu_lockline_unlock_mask(llm);
+                }
+                if (a == a1) break;
+            }
+        }
+        { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+          if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+        { extern uint32_t g_barrier_sync_watch;
+          uint32_t b = g_barrier_sync_watch;
+          if (b && (uint32_t)ea < b + 0xC0 && (uint32_t)ea + size > b + 0x40) {
+              static int _n = 0;
+              if (PS3_LOG_FIRST(_n, 64)) {
+                  uint32_t sn = ((uint32_t)spu->ls[0x1C8]<<24)|((uint32_t)spu->ls[0x1C9]<<16)|
+                                ((uint32_t)spu->ls[0x1CA]<<8)|spu->ls[0x1CB];
+                  const uint8_t* lp = (const uint8_t*)ls_ptr;
+                  fprintf(stderr, "[sync-PUT] spuNum=%u pc=0x%05X ea=0x%08X (sync+0x%X) row={%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X}\n",
+                          sn, (uint32_t)spu->pc, (uint32_t)ea, (uint32_t)ea - b,
+                          lp[0],lp[1],lp[2],lp[3],lp[4],lp[5],lp[6],lp[7],
+                          lp[8],lp[9],lp[10],lp[11],lp[12],lp[13],lp[14],lp[15]);
+              }
+          } }
+    }
+    return 0;
+}
+
+/* (dm1, 2026-11-25) PS3_SPU_CMD_LEAN (default 1; 0 = the path as before; 2 = check mode): a plain GET / PUT from
+ * the lifted code (spu_wrch_cmd_fast), the sync GET and the runner went spu_wrch_cmd_fast -> spu_mfc_cmd_fast ->
+ * mfc_do_transfer -> mfc_do_transfer_lean, testing on every command gates that are fixed for the whole run: the DMA
+ * statistics (PS3_SPU_DMASTAT), the bench delay (spu_dbg_dma_delay: a call; PS3_DBG_DMA_DELAY_NS / PS3_LIVEAB),
+ * PS3_SPU_FASTCH, PS3_SPU_DMA_FAST and PS3_SPU_DMA_LEAN twice each, PS3_SPU_FASTCH_FENCE twice, PS3_SPU_GET_WIDE,
+ * SPU_LS_WATCH; and every PUT called spu_coh_is_reserved (another TU) twice per 128-byte line. Here those gates are
+ * read once (s_cmd_ok: 1 when every one is at the value the fast path needs; PS3_SPU_DMA_LEAN's live toggle sets it
+ * again), and the command runs the same steps in the same order: the MFC engine, the tag bit cleared, the transfer
+ * (mfc_do_transfer_lean_k: the same checks, copy, overlay note, coherence and PUT hook; the bitmap test inline; the
+ * recorder's path when it is on), the tag bit set unless the tag's list is stalled. What stays per command: the
+ * command kind, the context's policy mode and image (2 = the raw SPU's own path), the recorder, the edge viewport and
+ * the overlay note's own state. Check mode: the old path runs; each plain command's verdict (lean or not) is compared
+ * with what the old path's gates say at that command; a difference is counted and printed. */
+static int s_dmastat = -1, s_ds_ovl = -1;   /* PS3_SPU_DMASTAT (below); PS3_SPU_DMASTAT_OVL=<id>: that overlay's DMA sites too */
+static int s_cmd_lean = -1, s_cmd_dd_off, s_cmd_dd_env;
+static unsigned long long s_cmd_chk_n, s_cmd_chk_bad;
+static void spu_cmd_ok_set(void)
+{
+    const int ok = s_cmd_lean > 0 && __atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) > 0 &&
+                   __atomic_load_n(&g_spu_dma_fast, __ATOMIC_RELAXED) > 0 && __atomic_load_n(&g_spu_dma_lean, __ATOMIC_RELAXED) &&
+                   !s_fastch_fence && s_dmastat == 0 && s_cmd_dd_off &&
+                   __atomic_load_n(&g_spu_get_wide, __ATOMIC_RELAXED) > 0 && __atomic_load_n(&g_spu_ls_watch_n, __ATOMIC_RELAXED) == 0;
+    __atomic_store_n(&s_cmd_ok, ok, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) void spu_cmd_lean_init(void)
+{
+    const char* e = getenv("PS3_SPU_CMD_LEAN");
+    s_cmd_lean = !e ? 0 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+    if (__atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) < 0) (void)spu_fastch_init();   /* also PS3_SPU_DMA_LEAN's watch */
+    (void)spu_dma_fast();                                                                 /* PS3_SPU_DMA_FAST */
+    if (__atomic_load_n(&g_spu_get_wide, __ATOMIC_RELAXED) < 0) (void)spu_get_wide_init();
+    if (g_spu_ls_watch_n < 0) { int n; (void)spu_ls_watch_list(&n); }
+    if (s_dmastat < 0) {   /* spu_wrch_cmd_fast's own read of the same variables */
+        const char* d = getenv("PS3_SPU_DMASTAT"); s_dmastat = d ? atoi(d) : 0;
+        const char* o = getenv("PS3_SPU_DMASTAT_OVL"); s_ds_ovl = o ? atoi(o) : -1;
+    }
+    const char* n = getenv("PS3_DBG_DMA_DELAY_NS");
+    s_cmd_dd_env = n && atoi(n) > 0;                                /* spu_dbg_dma_delay's own (read-once) setting */
+    s_cmd_dd_off = !s_cmd_dd_env && !getenv("PS3_LIVEAB");          /* no delay can be asked for in this run */
+    spu_cmd_ok_set();
+    fprintf(stderr, "[spu] lean DMA command path (PS3_SPU_CMD_LEAN): %s, gates %s\n",
+            s_cmd_lean == 2 ? "check mode (the old path runs)" : s_cmd_lean ? "on" : "off",
+            __atomic_load_n(&s_cmd_ok, __ATOMIC_ACQUIRE) ? "all at their fast values" : "not all at their fast values: the old path");
+}
+/* the old path's gates for one plain command, read as spu_mfc_cmd_fast / mfc_do_transfer read them (check mode) */
+static __attribute__((noinline)) void spu_cmd_lean_chk(const spu_context* ctx, uint32_t cmd)
+{
+    if (!spu_cmd_plain_xfer(cmd) || ctx->policy_mode || ctx->image_id == 2) return;
+    int lab = -1;
+#ifndef _WIN32   /* no PS3_LIVEAB on Windows (spu_dbg_dma_delay above) */
+    if (&g_ps3_lab) lab = g_ps3_lab[9];
+#endif
+    const int old = s_dmastat == 0 && !s_cmd_dd_env && lab < 0 && __atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) > 0 &&
+                    spu_dma_fast() && !s_fastch_fence && __atomic_load_n(&g_spu_get_wide, __ATOMIC_RELAXED) > 0 && g_spu_ls_watch_n == 0;
+    const int pred = __atomic_load_n(&s_cmd_ok, __ATOMIC_ACQUIRE) > 0;
+    const unsigned long long c = __atomic_add_fetch(&s_cmd_chk_n, 1, __ATOMIC_RELAXED);
+    if (old != pred && __atomic_add_fetch(&s_cmd_chk_bad, 1, __ATOMIC_RELAXED) <= 8)
+        fprintf(stderr, "[spu] lean command CHECK: cmd 0x%X predicted %s, the old path's gates say %s\n", cmd, pred ? "lean" : "old", old ? "lean" : "old");
+    if ((c & ((1u << 22) - 1)) == 0)
+        fprintf(stderr, "[spu] lean command check: %llu plain commands, %llu differ\n", c, s_cmd_chk_bad);
+}
+/* The plain GET / PUT, gates decided: spu_mfc_cmd_fast's steps after its gates (the bench delay does nothing with
+ * them off), with mfc_do_transfer's two branches (the recorder; spu_dma_fast() known on). */
+static inline __attribute__((always_inline)) void spu_cmd_lean_xfer(spu_context* ctx, uint32_t cmd)
+{
+    mfc_engine* mfc = mfc_for(ctx);
+    const uint32_t tag = ctx->mfc_tag & 0x1F;
+    mfc->tag_completed &= ~(1u << tag);
+    const uint32_t lsa = ctx->mfc_lsa, size = ctx->mfc_size;
+    const uint64_t ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
+    int rc;
+    if (!(__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_dma(ctx, lsa, ea, size, cmd, &rc)))
+        (void)mfc_do_transfer_lean_x(ctx, lsa, ea, size, cmd);
+    if (!(ctx->list_stall_mask & (1u << tag))) mfc->tag_completed |= (1u << tag);
+}
 /* MFC_WrTagUpdate: mfc_channel_write's case plus spu_wrch's event raise. */
 static inline void spu_mfc_tagupd_do(spu_context* ctx, uint32_t v)
 {
@@ -1639,7 +1980,7 @@ static inline void spu_mfc_tagupd_do(spu_context* ctx, uint32_t v)
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 /* (deck) PS3_SPU_DMASTAT=<seconds>: DMA commands, bytes and TSC cycles in this function, per resident job
  * overlay (job module id; 0 = none), printed every <seconds>. Off: one load and a branch. */
-static int s_dmastat = -1, s_ds_ovl = -1;   /* PS3_SPU_DMASTAT_OVL=<id>: that overlay's DMA sites too */
+/* (s_dmastat, s_ds_ovl: above, with PS3_SPU_CMD_LEAN) */
 static unsigned long long s_ds_n[256], s_ds_b[256], s_ds_c[256], s_ds_t0;
 static struct { uint32_t key; unsigned long long n, b; } s_ds_site[512];   /* key = pc | cmd << 20 */
 static __attribute__((noinline, cold)) void spu_dmastat_print(unsigned long long now)
@@ -1673,9 +2014,26 @@ static __attribute__((noinline, cold)) void spu_dmastat_print(unsigned long long
     memset(s_ds_n, 0, sizeof s_ds_n); memset(s_ds_b, 0, sizeof s_ds_b); memset(s_ds_c, 0, sizeof s_ds_c);
     __atomic_store_n(&lk, 0, __ATOMIC_RELEASE);
 }
+/* (se1) PS3_SPU_NATIVE_CHECK (spu_native_entry, below): while a check is open on this thread, its DMA commands and
+ * tag updates go through spu_nck_dma first (1 = it handled the operation). s_nck_dma is 0 unless the check mode is
+ * on: one load and a branch not taken. */
+static int s_nck_dma;
+static int spu_nck_dma(spu_context* ctx, int kind, uint32_t v);
 /* Called from the lifted code's inline wrch (spu_helpers.h), recorder off. */
 void spu_wrch_cmd_fast(spu_context* ctx, uint32_t cmd)
 {
+    if (__builtin_expect(s_nck_dma, 0) && spu_nck_dma(ctx, 1, cmd)) return;
+    /* (dm1) PS3_SPU_CMD_LEAN */
+    {   const int ok = __atomic_load_n(&s_cmd_ok, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(ok > 0, 1) && s_cmd_lean == 1) {
+            if (__builtin_expect(spu_cmd_plain_xfer(cmd) && !ctx->policy_mode && ctx->image_id != 2, 1)) {
+                DM1_RA(DMF_CMDF); DM1_COUNT(mfc_is_get(cmd) ? DK_CMDF_GET : DK_CMDF_PUT, 1);
+                spu_cmd_lean_xfer(ctx, cmd);
+                return;
+            }
+        } else if (__builtin_expect(ok < 0 || s_cmd_lean < 0, 0)) spu_cmd_lean_init();
+        if (__builtin_expect(s_cmd_lean == 2, 0)) spu_cmd_lean_chk(ctx, cmd);
+    }
     if (__builtin_expect(s_dmastat != 0, 0)) {
         if (s_dmastat < 0) {
             const char* e = getenv("PS3_SPU_DMASTAT"); s_dmastat = e ? atoi(e) : 0;
@@ -1701,10 +2059,19 @@ void spu_wrch_cmd_fast(spu_context* ctx, uint32_t cmd)
         return;
     }
 plain:
+#ifdef DM1_DIAG
+    DM1_RA(DMF_CMDF);
+    if (spu_mfc_cmd_fast(ctx, cmd)) { DM1_COUNT(mfc_is_get(cmd) ? DK_CMDF_GET : DK_CMDF_PUT, 1); return; }
+    DM1_COUNT(DK_CMDF_SLOW, 1);
+    spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(cmd));
+#else
     if (!spu_mfc_cmd_fast(ctx, cmd)) spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(cmd));
+#endif
 }
 void spu_wrch_tagupd_fast(spu_context* ctx, uint32_t v)
 {
+    if (__builtin_expect(s_nck_dma, 0) && spu_nck_dma(ctx, 2, v)) return;
+    DM1_RA(DMF_TAGF); DM1_COUNT(DK_TAGUPD_FAST, 1);
     if (__builtin_expect(__atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) <= 0, 0) &&
         !(g_spu_fastch < 0 && spu_fastch_init() > 0)) { spu_wrch(ctx, MFC_WrTagUpdate, spu_make_preferred_u32(v)); return; }
     spu_mfc_tagupd_do(ctx, v);
@@ -1716,6 +2083,10 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
      * checks a replayed one's against its recording. Off: a load and a branch. */
     if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_wrch(ctx, channel, value._u32[0]))
         return;
+    if (__builtin_expect(s_nck_dma, 0) && (channel == MFC_Cmd || channel == MFC_WrTagUpdate) &&
+        spu_nck_dma(ctx, channel == MFC_Cmd ? 4 : 3, value._u32[0]))
+        return;
+    DM1_RA(DMF_WRCH);
     if (__builtin_expect(g_spu_wrch_inline < 0, 0)) spu_wrch_inline_init();
     spu_dma_lean_init();
     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
@@ -1733,13 +2104,18 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
          * not the plain GET/PUT the DMA engine would do. */
-        if (channel == MFC_Cmd && spu_mfc_cmd_fast(ctx, v)) return;   /* PS3_SPU_FASTCH */
+        if (channel == MFC_Cmd && spu_mfc_cmd_fast(ctx, v)) { DM1_COUNT(DK_W_CMD_FAST, 1); return; }   /* PS3_SPU_FASTCH */
         if (channel == MFC_WrTagUpdate && __atomic_load_n(&g_spu_fastch, __ATOMIC_RELAXED) > 0) {
+            DM1_COUNT(DK_W_TAGUPD, 1);
             spu_mfc_tagupd_do(ctx, v);
             return;
         }
-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
-            return;
+        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v)) { DM1_COUNT(DK_W_ATOMIC, 1); return; }
+#ifdef DM1_DIAG
+        if (channel == MFC_Cmd) { DM1_COUNT(DK_W_CMD_OTHER, 1); if (v & 4u) DM1_COUNT(DK_LIST, 1); }
+        else if (channel != MFC_WrTagUpdate) DM1_COUNT(DK_W_PARAM, 1);
+        else DM1_COUNT(DK_W_TAGUPD, 1);
+#endif
         /* PS3_SPU_CH_LEAN (default 1): the parameter channels only latch a
          * context field (mfc_channel_write's own cases, verbatim) -- five of
          * the ~eight writes of every DMA, each of which looked up the MFC
@@ -1772,6 +2148,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         return;
     }
 
+    DM1_COUNT(DK_W_OTHERCH, 1);
     switch (channel) {
     case SPU_WrOutMbox:
         /* A raw SPU's outbound mailbox is one entry deep and wrch stalls while
@@ -1812,11 +2189,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         break;
     case SPU_WrDec:          ctx->decrementer = v;
                              ctx->dec_base_ns = spu_host_ns();              break;
-    case SPU_WrEventMask:    ctx->event_mask = v;                                   /* WrEventMask */
-        { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_EVMASK_TRACE") ? 1 : 0;
-          if (s_t && v && ctx->image_id >= 199) fprintf(stderr, "[evmask] img=%d pc=0x%05X lr=0x%05X mask=0x%X\n",
-                                                        ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0], v); }
-        break;
+    case SPU_WrEventMask:    ctx->event_mask = v;                           break; /* WrEventMask */
     case SPU_WrEventAck:
         /* Under the lock-line lock, because every producer of the LR bit sets
          * it under that lock: the PPU coherent store, and a peer SPU's PUTLLC,
@@ -2179,10 +2552,8 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             if (!spu_ch_ready(ctx, channel)) {
                 ft_sleeps++;
-                static int s_repoll = -1;   /* PS3_SPU_WAIT_REPOLL_MS (default 10): the re-poll when no producer wakes it */
-                if (__builtin_expect(s_repoll < 0, 0)) { const char* e = getenv("PS3_SPU_WAIT_REPOLL_MS"); const int v = e && *e ? atoi(e) : 10; s_repoll = v < 1 ? 1 : v; }
                 if (!SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
-                                               (SRWLOCK*)&ctx->ch_wait_lock, (DWORD)s_repoll, 0))
+                                               (SRWLOCK*)&ctx->ch_wait_lock, 10, 0))
                     ft_timeouts++;
             }
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
@@ -2230,6 +2601,7 @@ static __attribute__((noinline, cold)) void spu_rdch_inline_init(void)
 
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    DM1_RA(DMF_RDCH); DM1_COUNT(DK_RDCH, 1);
     if (__builtin_expect(g_spu_rdch_inline < 0, 0)) spu_rdch_inline_init();
     /* A recorded job's channel reads are logged; a replayed one's are served or
      * checked (spu_jobrec.h). */
@@ -2587,6 +2959,32 @@ static inline uint32_t spu_fn_hash(uint32_t addr)
     return ((addr >> 2) * 2654435761u) & (SPU_FN_HASH_SIZE - 1);
 }
 
+/* A second index by (address, image), for spu_lookup in a context with an image while no function is registered under
+ * the wildcard image 0. Then the walk above can only answer the first entry of exactly that image, and the job modules
+ * are what makes it long: 21 of them sit at the same local-store addresses, so an address most of them have costs a
+ * cache line per module, and an address the image does not have costs all of them. Only the first entry of a pair is
+ * in this index, so the first registered still wins; a replaced function is swapped in the entry itself.
+ * PS3_SPU_LOOKUP_EXACT=0 = always the walk. */
+static uint32_t s_pair_head[SPU_FN_HASH_SIZE];
+static uint32_t s_pair_next[SPU_FN_REGISTRY_MAX];
+static uint32_t s_reg_wild;                /* functions registered under image 0 */
+static int s_lookup_exact = 1;
+__attribute__((constructor)) static void spu_lookup_exact_init(void)
+{
+    const char* e = getenv("PS3_SPU_LOOKUP_EXACT");
+    s_lookup_exact = !(e && e[0] == '0');
+}
+static inline uint32_t spu_pair_hash(uint32_t addr, int image_id)
+{
+    return (((addr >> 2) + ((uint32_t)image_id << 16)) * 2654435761u) >> 15;   /* 17 bits: SPU_FN_HASH_SIZE */
+}
+static inline const spu_reg_entry* spu_pair_find(uint32_t addr, int image_id)
+{
+    for (uint32_t n = s_pair_head[spu_pair_hash(addr, image_id)]; n; n = s_pair_next[n - 1])
+        if (s_registry[n - 1].addr == addr && s_registry[n - 1].image_id == image_id) return &s_registry[n - 1];
+    return NULL;
+}
+
 /* Image currently being registered. SPURS images (kernel/policy/job) overlap in
  * LS, so each registers under a distinct id via spu_begin_image() before calling
  * its (prefixed) spu_recomp_register(). Single-image callers leave it 0. */
@@ -2597,6 +2995,22 @@ void spu_begin_image(int image_id) { s_reg_image = image_id; }
  * replaced function, an image marked relocatable): spu_indirect_branch's
  * inline cache keys on it. */
 volatile uint32_t g_spu_reg_gen = 1;
+/* (jw3) PS3_SPU_API_DIRECT: the job-manager API memo's epoch (spu_context.api_*, spu_api_memo_fn): 0 = off, else a new
+ * value after every registry change (everything above that bumps g_spu_reg_gen) and every toggle the resolver's
+ * slow-path routing reads (spu_api_epoch_set): a memo filled under an older epoch is not used. */
+static volatile uint32_t g_spu_api_epoch;
+static uint32_t s_api_seq;
+static uint32_t spu_api_epoch_next(void)
+{
+    uint32_t e;
+    do e = __atomic_add_fetch(&s_api_seq, 1, __ATOMIC_RELAXED); while (!e);
+    return e;
+}
+static void spu_api_epoch_renew(void)   /* after a registry change (g_spu_reg_gen bumped) */
+{
+    if (__atomic_load_n(&g_spu_api_epoch, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_spu_api_epoch, spu_api_epoch_next(), __ATOMIC_RELEASE);
+}
 
 /* Swap the lifted function registered for (image, addr) and return the old one
  * (NULL when there is none). Registration appends, and lookups take the first
@@ -2617,6 +3031,7 @@ spu_fn spu_replace_function(int image_id, uint32_t addr, spu_fn fn)
             s_registry[i].fn = fn;
             spu_replaced_hint_note(addr);
             __atomic_add_fetch(&g_spu_reg_gen, 1, __ATOMIC_RELEASE);
+            spu_api_epoch_renew();   /* (jw3) */
             return old;
         }
     return NULL;
@@ -2665,7 +3080,14 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     else
         s_hash_next[s_hash_tail[h] - 1] = i + 1;
     s_hash_tail[h] = i + 1;
+    if (!s_reg_image) s_reg_wild++;
+    if (!spu_pair_find(addr, s_reg_image)) {
+        const uint32_t ph = spu_pair_hash(addr, s_reg_image);
+        s_pair_next[i] = s_pair_head[ph];
+        s_pair_head[ph] = i + 1;
+    }
     __atomic_add_fetch(&g_spu_reg_gen, 1, __ATOMIC_RELEASE);
+    spu_api_epoch_renew();   /* (jw3) */
 }
 
 /* Report a CROSS-IMAGE match: the registry served a function some other image
@@ -2727,9 +3149,26 @@ static int spu_image_is_reloc(int image_id)
  * g_spu_native_ran counts, per thread, the calls a rewrite took (the job replay
  * reads it: a rewrite leaves the volatile registers r2, r4..r79 as the SPU ABI
  * allows, which no caller reads, so the replay compares the ABI-visible ones). */
-#define SPU_NATIVE_MAX 32
-static struct { int image_id; uint32_t addr; int (*fn)(spu_context*); } s_native[SPU_NATIVE_MAX];
-static int s_native_n, s_native_on = -1;
+#define SPU_NATIVE_MAX 128  /* (edge2) 31 were in use; PS3RECOMP_EDGE_GPU registers four more; (mg64) + v0.6.4's (31 by 2026-12-08, job 217 3): a full table drops the next silently */
+/* (se1) ck_*: PS3_SPU_NATIVE_CHECK (below); image_id SPU_NATIVE_ANY_IMAGE (-1) = whatever image calls the address (a
+ * relocatable image's id depends on the lift's order: such a native checks its own code words instead) */
+#define SPU_NATIVE_ANY_IMAGE (-1)
+/* Set in the address by the hooks of a relocatable lift (tools/spu_lifter.py --relocatable): relative to code_base */
+#define SPU_NATIVE_IN_RELOC 0x80000000u
+static struct { int image_id; uint32_t addr; int (*fn)(spu_context*); uint32_t ck_flags; const char* name;
+                unsigned long long ck_seen, ck_n, ck_bad, ck_decl, ck_lost, ck_ops; } s_native[SPU_NATIVE_MAX];
+static int s_nck_on, s_nck_every = 1, s_nck_dump = 4;
+static int s_native_n, s_native_on = -1;               /* -1 not read yet, 0 off, 1 on, 2 on and a thread may let them rest */
+static SPU_THREAD_LOCAL int t_native_rest;
+/* (an1, 2026-11-25) PS3_SPU_NATIVE_HASH (default 1): the lookup by address through a small open-addressing table
+ * (index + 1 of an entry, linear probing, filled at registration in registration order, so along an address's probe
+ * sequence its entries come in the order the scan below meets them: the first one whose image matches is the
+ * scan's). 0 = the scan over every registered entry (44 with the Edge parts on: the lifted code calls this at the head
+ * of every function that has a native, in every job). */
+#define SPU_NATIVE_HBITS 8
+static uint8_t s_native_h[1u << SPU_NATIVE_HBITS];
+static int s_native_hash = 1;
+static inline unsigned spu_native_hk(uint32_t a) { return (a * 2654435761u) >> (32 - SPU_NATIVE_HBITS); }
 SPU_THREAD_LOCAL unsigned g_spu_native_ran;
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*))
 {
@@ -2737,30 +3176,546 @@ int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*))
     s_native[s_native_n].image_id = image_id;
     s_native[s_native_n].addr = addr;
     s_native[s_native_n].fn = fn;
+    s_native[s_native_n].name = "";
     s_native_n++;
+    unsigned h = spu_native_hk(addr);
+    while (s_native_h[h]) h = (h + 1u) & ((1u << SPU_NATIVE_HBITS) - 1u);   /* 64 entries in 256 slots: never full */
+    s_native_h[h] = (uint8_t)s_native_n;
     return 0;
+}
+/* ---- (se1, 2026-11-30) PS3_SPU_NATIVE_CHECK: the live check of a native against the lifted code ----
+ * Some SPU programs have no replay harness (the title's audio SPU runs Wwise in SPURS tasks, not as WWS jobs), so a
+ * native of their code is checked while the game runs. A REGION native (spu_native_register_ex, SPU_NCK_REGION) is
+ * entered from a hook the lift puts on one edge into a stretch of a lifted function (natives.txt `T@H:C`,
+ * spu_lifter.py) and, when it returns nonzero, the lifted function goes on at the region's exit C; the lift also puts
+ * spu_native_probe(ctx, T) on the lifted code's own way out of the region (falling through into C).
+ * With PS3_SPU_NATIVE_CHECK=<n>, every n-th entry of each region native is checked instead of taken:
+ *   1. the context is copied whole (registers, the 256 KB local store, the MFC fields) and the native runs on the copy:
+ *      its DMA GETs read guest memory into the copy's local store, its PUTs are hashed and not written, its tag
+ *      updates see the real MFC's completed tags (spu_nck_dma);
+ *   2. the entry returns 0: the lifted region runs on the real context as always, its commands and tag updates logged
+ *      on the way (a GET's source bytes and a PUT's local-store bytes hashed, a tag update's status);
+ *   3. at the probe the two are compared bit for bit: all 128 registers (SPU_NCK_ABIREGS: r0, r1, r3, r80..r127 only),
+ *      the whole local store, the MFC parameter fields, the tag mask and status, int_enable, the event status and
+ *      mask, and the two command logs (kind, command, LSA, EA, size, tag, data hash; mask, mode, status).
+ * The game goes on with the lifted code's results, so a wrong native changes nothing but the counters. Counted per
+ * native (checked, differ, declined, lost = the lifted code left the region another way); the first
+ * PS3_SPU_NATIVE_CHECK_DUMP (default 4) mismatches are printed in full; a line per native every 10 s.
+ * What it cannot see: a native's effects outside the context and the local store other than DMA (none of the audio
+ * natives has any), list DMA (counted as a mismatch: "list"), and a PUT whose data the native would have read back
+ * through guest memory later in the same region (the copy's PUTs are not written: that shows as a mismatch too).
+ * Bench / diag only; off (0) by default. */
+#define SPU_NCK_REGION  1u
+#define SPU_NCK_ABIREGS 2u
+#define SPU_NCK_OPS 512
+typedef struct { uint32_t kind, cmd, lsa, eah, eal, size, tag, mask, status; uint64_t hash; } spu_nck_op;
+typedef struct {
+    spu_context* scratch;
+    spu_context* real;
+    int pending, idx, mode, in_hook;       /* mode: 1 = the native on the copy, 2 = the lifted code on the real context */
+    unsigned nn, nl;
+    spu_nck_op on[SPU_NCK_OPS], ol[SPU_NCK_OPS];
+    uint64_t t_print;
+} spu_nck_state;
+static SPU_THREAD_LOCAL spu_nck_state* t_nck;
+static int s_nck_dumped;
+static int spu_nck_enter(spu_context* ctx, int i);
+int spu_native_register_ex(int image_id, uint32_t addr, int (*fn)(spu_context*), uint32_t ck_flags, const char* name)
+{
+    const int k = s_native_n;
+    if (spu_native_register(image_id, addr, fn) < 0) return -1;
+    s_native[k].ck_flags = ck_flags;
+    s_native[k].name = name ? name : "";
+    return 0;
+}
+static uint64_t spu_nck_hash(const uint8_t* p, uint32_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull ^ n;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+/* kind: 1 = a command from spu_wrch_cmd_fast, 4 = from spu_wrch; 2 = a tag update from spu_wrch_tagupd_fast, 3 = from
+ * spu_wrch (logged as 1 and 2). The lifted side runs the operation here (in_hook: the inner call passes) and logs it. */
+static int spu_nck_dma(spu_context* ctx, int kind, uint32_t v)
+{
+    spu_nck_state* st = t_nck;
+    if (!st || st->in_hook || !st->mode) return 0;
+    const int from = kind;
+    kind = (kind == 1 || kind == 4) ? 1 : 2;
+    if (st->mode == 1) {
+        if (ctx != st->scratch) return 0;
+        spu_nck_op op = { (uint32_t)kind, v, ctx->mfc_lsa, ctx->mfc_eah, ctx->mfc_eal, ctx->mfc_size, ctx->mfc_tag & 0x1F, 0, 0, 0 };
+        if (kind == 1) {
+            const uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK, ea = ctx->mfc_eal, size = ctx->mfc_size;
+            if (!spu_cmd_plain_xfer(v) || size == 0 || size > 0x4000 || (size >= 16 && (size & 15)) || ((lsa ^ ea) & 15) ||
+                lsa + size > SPU_LS_SIZE || !mfc_ea_range_committed(ea, size)) op.kind = 9;   /* not a plain transfer: not done */
+            else if (mfc_is_get(v)) { memcpy(&ctx->ls_store[lsa], vm_base + ea, size); op.hash = spu_nck_hash(&ctx->ls_store[lsa], size); }
+            else op.hash = spu_nck_hash(&ctx->ls_store[lsa], size);
+        } else {
+            op.mask = ctx->mfc_tag_mask;
+            op.status = mfc_for(st->real)->tag_completed & ctx->mfc_tag_mask;
+            ctx->mfc_tag_status = op.status;
+        }
+        if (st->nn < SPU_NCK_OPS) st->on[st->nn] = op;
+        st->nn++;
+        return 1;
+    }
+    if (ctx != st->real) return 0;
+    spu_nck_op op = { (uint32_t)kind, v, ctx->mfc_lsa, ctx->mfc_eah, ctx->mfc_eal, ctx->mfc_size, ctx->mfc_tag & 0x1F, 0, 0, 0 };
+    if (kind == 1) {
+        const uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK, ea = ctx->mfc_eal, size = ctx->mfc_size;
+        if (!spu_cmd_plain_xfer(v) || size == 0 || size > 0x4000 || (size >= 16 && (size & 15)) || ((lsa ^ ea) & 15) ||
+            lsa + size > SPU_LS_SIZE || !mfc_ea_range_committed(ea, size)) op.kind = 9;
+        else op.hash = spu_nck_hash(mfc_is_get(v) ? vm_base + ea : &ctx->ls_store[lsa], size);   /* the bytes it moves */
+    } else op.mask = ctx->mfc_tag_mask;
+    st->in_hook = 1;
+    if (from == 1) spu_wrch_cmd_fast(ctx, v);
+    else if (from == 2) spu_wrch_tagupd_fast(ctx, v);
+    else spu_wrch(ctx, from == 4 ? MFC_Cmd : MFC_WrTagUpdate, spu_make_preferred_u32(v));
+    st->in_hook = 0;
+    if (kind == 2) op.status = ctx->mfc_tag_status;
+    if (st->nl < SPU_NCK_OPS) st->ol[st->nl] = op;
+    st->nl++;
+    return 1;
+}
+static int spu_nck_enter(spu_context* ctx, int i)
+{
+    spu_nck_state* st = t_nck;
+    if (!st) {
+        st = (spu_nck_state*)calloc(1, sizeof *st);
+        void* raw = st ? malloc(sizeof(spu_context) + 64) : NULL;   /* per thread, kept for the run */
+        if (!raw) { free(st); return 0; }
+        st->scratch = (spu_context*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
+        t_nck = st;
+    }
+    if (st->pending) { __atomic_fetch_add(&s_native[st->idx].ck_lost, 1, __ATOMIC_RELAXED); st->pending = 0; st->mode = 0; }
+    if (s_nck_every > 1 && (__atomic_add_fetch(&s_native[i].ck_seen, 1, __ATOMIC_RELAXED) % (unsigned)s_nck_every) != 0) {
+        const int r = s_native[i].fn(ctx);   /* not this one: the native as without the check */
+        if (r) g_spu_native_ran++;
+        return r;
+    }
+    memcpy(st->scratch, ctx, sizeof *ctx);
+    st->scratch->ls = st->scratch->ls_store;
+    st->real = ctx; st->idx = i; st->nn = st->nl = 0;
+    __atomic_store_n(&s_nck_dma, 1, __ATOMIC_RELAXED);
+    st->mode = 1;
+    const int r = s_native[i].fn(st->scratch);
+    st->mode = 0;
+    if (!r) { __atomic_fetch_add(&s_native[i].ck_decl, 1, __ATOMIC_RELAXED); return 0; }
+    st->mode = 2; st->pending = 1;
+    return 0;   /* the lifted region runs on the real context; spu_native_probe compares */
+}
+static void spu_nck_print(int i)
+{
+    fprintf(stderr, "[spu-ncheck] %s (image %d, 0x%X): %llu checked, %llu differ, %llu declined, %llu lost, %llu DMA ops compared\n",
+            s_native[i].name, s_native[i].image_id, s_native[i].addr, s_native[i].ck_n, s_native[i].ck_bad,
+            s_native[i].ck_decl, s_native[i].ck_lost, s_native[i].ck_ops);
+}
+void spu_native_probe(spu_context* ctx, uint32_t addr)
+{
+    if (__builtin_expect(!s_nck_on, 1)) return;
+    spu_nck_state* st = t_nck;
+    if (!st || !st->pending || st->real != ctx || s_native[st->idx].addr != addr) return;
+    st->pending = 0; st->mode = 0;
+    const int i = st->idx;
+    const spu_context* a = ctx;            /* the lifted code's result */
+    const spu_context* b = st->scratch;    /* the native's */
+    char why[160]; int nw = 0; why[0] = 0;
+    int nreg = 0, nls = 0, nfld = 0, nops = 0;
+    for (int r = 0; r < 128; r++) {
+        if ((s_native[i].ck_flags & SPU_NCK_ABIREGS) && !(r == 0 || r == 1 || r == 3 || r >= 80)) continue;
+        if (memcmp(&a->gpr[r], &b->gpr[r], 16)) nreg++;
+    }
+    for (uint32_t o = 0; o < SPU_LS_SIZE; o += 4096)
+        if (memcmp(&a->ls_store[o], &b->ls_store[o], 4096)) {
+            for (uint32_t k = o; k < o + 4096; k += 16) if (memcmp(&a->ls_store[k], &b->ls_store[k], 16)) nls++;
+        }
+#define NCKF(f) if (a->f != b->f) nfld++;
+    NCKF(mfc_lsa) NCKF(mfc_eah) NCKF(mfc_eal) NCKF(mfc_size) NCKF(mfc_tag) NCKF(mfc_tag_mask) NCKF(mfc_tag_status)
+    NCKF(int_enable) NCKF(event_status) NCKF(event_mask) NCKF(atomic_stat)
+#undef NCKF
+    const unsigned nn = st->nn, nl = st->nl;
+    if (nn != nl || nn > SPU_NCK_OPS) nops++;
+    for (unsigned k = 0; k < nn && k < nl && k < SPU_NCK_OPS; k++) {
+        const spu_nck_op *x = &st->ol[k], *y = &st->on[k];
+        if (x->kind == 9 || y->kind == 9 || memcmp(x, y, sizeof *x)) nops++;
+    }
+    __atomic_fetch_add(&s_native[i].ck_n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_native[i].ck_ops, nl, __ATOMIC_RELAXED);
+    if (nreg || nls || nfld || nops) {
+        __atomic_fetch_add(&s_native[i].ck_bad, 1, __ATOMIC_RELAXED);
+        if (nreg) nw += snprintf(why + nw, sizeof why - (size_t)nw, " %d register(s)", nreg);
+        if (nls) nw += snprintf(why + nw, sizeof why - (size_t)nw, " %d LS quadword(s)", nls);
+        if (nfld) nw += snprintf(why + nw, sizeof why - (size_t)nw, " %d MFC/event field(s)", nfld);
+        if (nops) nw += snprintf(why + nw, sizeof why - (size_t)nw, " DMA log (%u lifted, %u native ops)", nl, nn);
+        if (s_nck_dumped < s_nck_dump) {
+            s_nck_dumped++;
+            fprintf(stderr, "[spu-ncheck] MISMATCH %s (image %d, 0x%X), check %llu:%s\n", s_native[i].name, ctx->image_id,
+                    addr, s_native[i].ck_n, why);
+            int shown = 0;
+            for (int r = 0; r < 128 && shown < 16; r++) {
+                if ((s_native[i].ck_flags & SPU_NCK_ABIREGS) && !(r == 0 || r == 1 || r == 3 || r >= 80)) continue;
+                if (!memcmp(&a->gpr[r], &b->gpr[r], 16)) continue;
+                shown++;
+                fprintf(stderr, "[spu-ncheck]   r%-3d lifted %08X %08X %08X %08X  native %08X %08X %08X %08X\n", r,
+                        a->gpr[r]._u32[0], a->gpr[r]._u32[1], a->gpr[r]._u32[2], a->gpr[r]._u32[3],
+                        b->gpr[r]._u32[0], b->gpr[r]._u32[1], b->gpr[r]._u32[2], b->gpr[r]._u32[3]);
+            }
+            shown = 0;
+            for (uint32_t k = 0; k < SPU_LS_SIZE && shown < 12; k += 16) {
+                if (!memcmp(&a->ls_store[k], &b->ls_store[k], 16)) continue;
+                shown++;
+                fprintf(stderr, "[spu-ncheck]   LS %05X lifted", k);
+                for (int j = 0; j < 16; j += 4) fprintf(stderr, " %02X%02X%02X%02X", a->ls_store[k + j], a->ls_store[k + j + 1], a->ls_store[k + j + 2], a->ls_store[k + j + 3]);
+                fprintf(stderr, "  native");
+                for (int j = 0; j < 16; j += 4) fprintf(stderr, " %02X%02X%02X%02X", b->ls_store[k + j], b->ls_store[k + j + 1], b->ls_store[k + j + 2], b->ls_store[k + j + 3]);
+                fputc('\n', stderr);
+            }
+            if (nfld)
+                fprintf(stderr, "[spu-ncheck]   fields lifted / native: lsa %X/%X eah %X/%X eal %X/%X size %X/%X tag %X/%X mask %X/%X "
+                        "status %X/%X int %u/%u ev %X/%X evmask %X/%X atomic %X/%X\n", a->mfc_lsa, b->mfc_lsa, a->mfc_eah, b->mfc_eah,
+                        a->mfc_eal, b->mfc_eal, a->mfc_size, b->mfc_size, a->mfc_tag, b->mfc_tag, a->mfc_tag_mask, b->mfc_tag_mask,
+                        a->mfc_tag_status, b->mfc_tag_status, a->int_enable, b->int_enable, a->event_status, b->event_status,
+                        a->event_mask, b->event_mask, a->atomic_stat, b->atomic_stat);
+            for (unsigned k = 0; k < nn && k < nl && k < SPU_NCK_OPS; k++) {
+                const spu_nck_op *x = &st->ol[k], *y = &st->on[k];
+                if (x->kind != 9 && y->kind != 9 && !memcmp(x, y, sizeof *x)) continue;
+                fprintf(stderr, "[spu-ncheck]   op %u lifted kind %u cmd %X lsa %X ea %X:%X size %X tag %u mask %X status %X hash %016llX"
+                        " | native kind %u cmd %X lsa %X ea %X:%X size %X tag %u mask %X status %X hash %016llX\n", k,
+                        x->kind, x->cmd, x->lsa, x->eah, x->eal, x->size, x->tag, x->mask, x->status, (unsigned long long)x->hash,
+                        y->kind, y->cmd, y->lsa, y->eah, y->eal, y->size, y->tag, y->mask, y->status, (unsigned long long)y->hash);
+                break;
+            }
+        }
+    }
+    const uint64_t now = (uint64_t)time(NULL);
+    if (!st->t_print) st->t_print = now;
+    if (now - st->t_print >= 10) {
+        st->t_print = now;
+        for (int k = 0; k < s_native_n; k++) if ((s_native[k].ck_flags & SPU_NCK_REGION) && s_native[k].ck_seen + s_native[k].ck_n) spu_nck_print(k);
+    }
+}
+/* (j211, 2026-12-10) PS3_SPU_NATIVE_ORDER (default 1): an image's own native before an any-image one at the same
+ * address. spu_native_entry takes the FIRST entry whose address and image match and returns its answer, so an
+ * any-image native registered before an image's own native at the same address hides it for good. Since se3
+ * (7bd3d4d, 2026-12-01) the audio output loop "relocmod_008f7300:0x45F8" (any image, audio_xform_native.c) sat in
+ * front of job 211's normal-map native (image 211, 0x45F8, nx_job211_native.c): it declined every job-211 call (not
+ * its code words) and job 211 ran its lifted 0x45F8, ~880 us a job instead of ~410 ("[j211] 0 calls" in every log).
+ * 1 = at the first lookup (every constructor has registered by then), each any-image entry that has an image's own
+ * entry at the same address registered AFTER it moves behind every other entry, the array and the hash chains
+ * rebuilt, registration order kept otherwise: in that image its own native is tried first (the any-image one, which
+ * declined there, is no longer asked), in every other image the own one does not match and the any-image one runs
+ * as before. A declined native changes nothing, so the order decides only which native runs. 0 = registration
+ * order (before). Done once (the first SPU threads may race into spu_native_init); a line names each moved entry. */
+static int s_native_order_st;   /* 0 not done, 1 running, 2 done */
+static __attribute__((noinline, cold)) void spu_native_order(void)
+{
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&s_native_order_st, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&s_native_order_st, __ATOMIC_ACQUIRE) != 2) Sleep(0);
+        return;
+    }
+    const char* o = getenv("PS3_SPU_NATIVE_ORDER");
+    const int on = o && o[0] == '1'; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+    const int n = s_native_n;
+    unsigned char late[SPU_NATIVE_MAX] = {0};
+    int nl = 0;
+    for (int i = 0; i < n; i++) {
+        if (s_native[i].image_id != SPU_NATIVE_ANY_IMAGE) continue;
+        for (int j = i + 1; j < n; j++) {
+            if (s_native[j].addr != s_native[i].addr || s_native[j].image_id == SPU_NATIVE_ANY_IMAGE) continue;
+            fprintf(stderr, "[spu-native] 0x%X: image %d's own native %s the any-image \"%s\" (PS3_SPU_NATIVE_ORDER=%d)\n",
+                    s_native[i].addr, s_native[j].image_id, on ? "now comes before" : "stays behind (never entered in its image)",
+                    s_native[i].name, on);
+            late[i] = 1;
+        }
+        nl += late[i];
+    }
+    if (on && nl) {
+        static __typeof__(s_native[0]) tmp[SPU_NATIVE_MAX];
+        int k = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < n; i++)
+                if (late[i] == pass) tmp[k++] = s_native[i];
+        memcpy(s_native, tmp, sizeof(s_native[0]) * (size_t)n);
+        memset(s_native_h, 0, sizeof s_native_h);
+        for (int i = 0; i < n; i++) {
+            unsigned h = spu_native_hk(s_native[i].addr);
+            while (s_native_h[h]) h = (h + 1u) & ((1u << SPU_NATIVE_HBITS) - 1u);
+            s_native_h[h] = (uint8_t)(i + 1);
+        }
+    }
+    __atomic_store_n(&s_native_order_st, 2, __ATOMIC_RELEASE);
+}
+/* PS3_SPU_NATIVE_OFF=<hex addresses, ',' between> (diagnosis): these natives decline every call, the lifted code runs instead */
+static int spu_native_never(spu_context* ctx) { (void)ctx; return 0; }
+static __attribute__((noinline, cold)) void spu_native_off(const char* list)
+{
+    for (const char* p = list; p && *p;) {
+        char* end;
+        const uint32_t at = (uint32_t)strtoul(p, &end, 16);
+        if (end == p) break;
+        for (int i = 0; i < s_native_n; i++)
+            if (s_native[i].addr == at) { s_native[i].fn = spu_native_never; fprintf(stderr, "[spu-native] off: %s, image %d, 0x%X\n", s_native[i].name, s_native[i].image_id, at); }
+        p = *end ? end + 1 : end;
+    }
+}
+static __attribute__((noinline, cold)) void spu_native_init(void)
+{
+    spu_native_order();
+    spu_native_off(getenv("PS3_SPU_NATIVE_OFF"));
+    const char* e = getenv("PS3_SPU_NATIVE");
+    const char* h = getenv("PS3_SPU_NATIVE_HASH");
+    const int on = !(e && e[0] == '0');
+    s_native_hash = h && h[0] == '1'; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+    fprintf(stderr, "[spu-native] %d native rewrite(s) registered, %s%s\n", s_native_n,
+            on ? "on" : "off (PS3_SPU_NATIVE=0)", s_native_hash ? "" : ", looked up by a scan (PS3_SPU_NATIVE_HASH=0)");
+    /* (se1) PS3_SPU_NATIVE_CHECK=<n> (bench / diag only, default 0): the live check, every n-th call of each region
+     * native (1 = every call); PS3_SPU_NATIVE_CHECK_DUMP=<n> mismatches printed in full (default 4) */
+    const char* c = getenv("PS3_SPU_NATIVE_CHECK");
+    const char* cd = getenv("PS3_SPU_NATIVE_CHECK_DUMP");
+    if (cd && *cd) s_nck_dump = atoi(cd);
+    if (on && c && atoi(c) > 0) {
+        int nr = 0;
+        for (int i = 0; i < s_native_n; i++) nr += (s_native[i].ck_flags & SPU_NCK_REGION) != 0;
+        s_nck_every = atoi(c);
+        __atomic_store_n(&s_nck_on, 1, __ATOMIC_RELEASE);
+        fprintf(stderr, "[spu-ncheck] PS3_SPU_NATIVE_CHECK=%d: the live check of %d region native(s), every %d%s call: "
+                "the native runs on a copy of the context, the lifted code on the real one, compared at the region's exit "
+                "(all 128 registers, the 256 KB local store, the MFC fields, the DMA commands and tag updates)\n",
+                s_nck_every, nr, s_nck_every, s_nck_every == 1 ? "" : "-th");
+        for (int i = 0; i < s_native_n; i++)
+            if (s_native[i].ck_flags & SPU_NCK_REGION)
+                fprintf(stderr, "[spu-ncheck]   %s: image %d, 0x%X\n", s_native[i].name, s_native[i].image_id, s_native[i].addr);
+    }
+    __atomic_store_n(&s_native_on, on, __ATOMIC_RELEASE);
+}
+/* A native inside a relocatable module (spu_overlay_register_region_reloc). Such a module runs as part of another job:
+ * ctx->image_id and resident_ovl go on naming that job, the module itself is the resident code slot that lies at
+ * code_base. Its natives are registered with the module's own image (or SPU_NATIVE_ANY_IMAGE) and an address relative
+ * to code_base; the job's image may have a native at the same number, which is not meant here. */
+/* A hook that finds no native silently runs the lifted code, so it is said: the first call taken, declined and not found,
+ * the last two again at every power of two. */
+static __attribute__((noinline, cold)) void spu_native_reloc_said(const char* name, uint32_t addr, const char* what, unsigned n)
+{
+    fprintf(stderr, "[spu-native] loaded code 0x%X (%s): %s, call %u\n", addr, name, what, n);
+}
+static __attribute__((noinline)) int spu_native_entry_reloc(spu_context* ctx, uint32_t addr)
+{
+    static unsigned taken, declined, missing;
+    for (int i = 0; i < s_native_n; i++) {
+        if (s_native[i].addr != addr) continue;
+        const int any = s_native[i].image_id == SPU_NATIVE_ANY_IMAGE;
+        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; slot++) {
+            if (ctx->resident_code[slot].image_id <= 0 || !ctx->resident_code[slot].reloc ||
+                (!any && ctx->resident_code[slot].image_id != s_native[i].image_id) ||
+                ctx->resident_code[slot].lsa != ctx->code_base || addr >= ctx->resident_code[slot].size ||
+                spu_slot_word_stale(ctx, slot, ctx->code_base + addr)) continue;
+            const int r = s_native[i].fn(ctx);
+            if (r) {
+                g_spu_native_ran++;
+                if (__builtin_expect(!__atomic_load_n(&taken, __ATOMIC_RELAXED), 0) && !__atomic_exchange_n(&taken, 1u, __ATOMIC_RELAXED))
+                    spu_native_reloc_said(s_native[i].name, addr, "native", 1);
+            } else {
+                const unsigned n = __atomic_add_fetch(&declined, 1u, __ATOMIC_RELAXED);
+                if (!(n & (n - 1u))) spu_native_reloc_said(s_native[i].name, addr, "declined, the lifted code runs", n);
+            }
+            return r;
+        }
+    }
+    const unsigned n = __atomic_add_fetch(&missing, 1u, __ATOMIC_RELAXED);
+    if (!(n & (n - 1u))) spu_native_reloc_said("?", addr, "NO native found, the lifted code runs", n);
+    return 0;
+}
+/* What a native hands back runs as lifted code, which nobody sees but the clock: counted, and said at every power of two from the 16th
+ * on. PS3_SPU_NATIVE_STATS=1: also the calls it took, and all of it as a table at exit. */
+static struct { unsigned long long took, back; } s_native_calls[SPU_NATIVE_MAX];
+static int s_native_count = -1;
+static void spu_native_table(void)
+{
+    for (int i = 0; i < s_native_n; i++)
+        if (s_native_calls[i].took || s_native_calls[i].back)
+            fprintf(stderr, "[spu-native] at exit: image %d, 0x%X %s: %llu calls taken, %llu handed back\n", s_native[i].image_id, s_native[i].addr,
+                    s_native[i].name, s_native_calls[i].took, s_native_calls[i].back);
+}
+static __attribute__((noinline, cold)) void spu_native_count_init(void)
+{
+    const char* e = getenv("PS3_SPU_NATIVE_STATS");
+    const int on = e && *e == '1';
+    int none = -1;
+    if (__atomic_compare_exchange_n(&s_native_count, &none, on, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && on) atexit(spu_native_table);
+}
+static __attribute__((noinline, cold)) void spu_native_handed_back(int i)
+{
+    const unsigned long long n = __atomic_add_fetch(&s_native_calls[i].back, 1ull, __ATOMIC_RELAXED);
+    if (n >= 16 && !(n & (n - 1u)) && s_native[i].fn != spu_native_never)
+        fprintf(stderr, "[spu-native] image %d, 0x%X %s: handed back to the lifted code %llu times\n", s_native[i].image_id, s_native[i].addr, s_native[i].name, n);
+}
+static inline __attribute__((always_inline)) int spu_native_run(spu_context* ctx, int i)
+{
+    const int r = s_native[i].fn(ctx);
+    if (__builtin_expect(!r, 0)) { spu_native_handed_back(i); return 0; }
+    g_spu_native_ran++;
+    if (__builtin_expect(s_native_count, 0)) {
+        if (s_native_count < 0) spu_native_count_init();
+        __atomic_add_fetch(&s_native_calls[i].took, 1ull, __ATOMIC_RELAXED);
+    }
+    return r;
+}
+/* This thread runs the lifted code alone from here on (on = 1), until on = 0: the check of a whole job needs the original's answer, and
+ * the job's rewritten functions may share their loops with what is checked. */
+void spu_native_rest(int on)
+{
+    if (__atomic_load_n(&s_native_on, __ATOMIC_ACQUIRE) < 0) spu_native_init();
+    int one = 1;
+    t_native_rest = on;
+    if (on) __atomic_compare_exchange_n(&s_native_on, &one, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 int spu_native_entry(spu_context* ctx, uint32_t addr)
 {
-    if (__builtin_expect(s_native_on < 0, 0)) {
-        const char* e = getenv("PS3_SPU_NATIVE");
-        s_native_on = !(e && e[0] == '0');
-        fprintf(stderr, "[spu-native] %d native rewrite(s) registered, %s\n", s_native_n,
-                s_native_on ? "on" : "off (PS3_SPU_NATIVE=0)");
+    if (__builtin_expect(__atomic_load_n(&s_native_on, __ATOMIC_ACQUIRE) < 0, 0)) spu_native_init();
+    if (__builtin_expect(s_native_on != 1, 0) && (!s_native_on || t_native_rest)) return 0;
+    if (addr & SPU_NATIVE_IN_RELOC) return spu_native_entry_reloc(ctx, addr & ~SPU_NATIVE_IN_RELOC);
+    if (__builtin_expect(s_native_hash, 1)) {
+        for (unsigned h = spu_native_hk(addr);; h = (h + 1u) & ((1u << SPU_NATIVE_HBITS) - 1u)) {
+            const unsigned k = s_native_h[h];
+            if (!k) return 0;
+            const int i = (int)k - 1;
+            if (s_native[i].addr == addr &&
+                (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id ||
+                 s_native[i].image_id == SPU_NATIVE_ANY_IMAGE)) {
+                if (__builtin_expect(s_nck_on, 0) && (s_native[i].ck_flags & SPU_NCK_REGION)) return spu_nck_enter(ctx, i);
+                return spu_native_run(ctx, i);
+            }
+        }
     }
-    if (!s_native_on) return 0;
     for (int i = 0; i < s_native_n; i++)
         if (s_native[i].addr == addr &&
-            (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id)) {
-            const int r = s_native[i].fn(ctx);
-            if (r) g_spu_native_ran++;
-            return r;
+            (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id ||
+             s_native[i].image_id == SPU_NATIVE_ANY_IMAGE)) {
+            if (__builtin_expect(s_nck_on, 0) && (s_native[i].ck_flags & SPU_NCK_REGION)) return spu_nck_enter(ctx, i);
+            return spu_native_run(ctx, i);
         }
     return 0;
 }
 
+/* (edge3) A native's GET with the DMA engine's own semantics (its checks, the edgevp viewport scaling of a 128-byte
+ * GET, the overlay note, the job recorder): one list element's or a plain GET's lsa / ea / size. The Edge rewrite
+ * (PS3RECOMP_EDGE_GPU parts B + C) does the list elements it keeps this way and leaves the stream elements out. */
+int spu_native_get(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size)
+{
+    return mfc_do_transfer(ctx, lsa, (uint64_t)ea, size, MFC_GET_CMD);
+}
+
+/* (cq1, 2026-11-25) A native's synchronous GET with the effects of Sony's usual SPU sequence
+ *     int off; wrch LSA, EAL, Size, TagID(tagw); wrch Cmd(GET 0x40); int on;
+ *     mask = 1 << tagw; loop { int off; wrch WrTagMask(mask); wrch WrTagUpdate(1 = any); s = rdch RdTagStat; int on }
+ *     until s == mask
+ * (job 220's 0x91B8; the lifted code's interrupt windows are const-bi gotos) on the fast channel paths, in one call:
+ * the same context fields (mfc_lsa / eal / size / tag, mfc_tag_mask, mfc_tag_status, int_enable = 1 at the end; EAH
+ * is left as it is, as the SPU code leaves it), the same command path (spu_wrch_cmd_fast: the DMA statistics, the
+ * fast plain GET or the generic chain) and the same tag update (spu_mfc_tagupd_do). Returns 1 when done; 0 (nothing
+ * done) where the lifted sequence could do anything else: the job recorder on (its channel log), the inline channel
+ * stores or the fast channels off, an event mask set (an interrupt could be taken in the windows), an interrupt state
+ * saved, a stop request, or a tag word whose mask is not one bit. The caller then runs the SPU sequence itself. */
+/* PS3_SPU_GETSYNC_TSC=1 (measurement only): TSC cycles of the three parts (the checks and field stores, the command, the
+ * tag update) summed, a line every 2^20 calls. */
+static int s_gs_tsc = -1, s_gs_lean = -1;
+static unsigned long long s_gs_o[3];  /* the overlay note's parts (spu_overlay_note_get): the fast test, the lean part, calls */
+/* mfc_ea_range_committed's steady state: every 64 KB page of the range in the committed-page bitmap (else 0: the
+ * caller takes the general path, which runs the full test) */
+static inline int spu_gs_committed(uint32_t e, uint32_t size)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    const uint32_t p0 = e >> 16, p1 = (e + size - 1u) >> 16;
+    return ((__atomic_load_n(&g_vm_page_bitmap[p0 >> 3], __ATOMIC_ACQUIRE) >> (p0 & 7)) & 1) &&
+           ((__atomic_load_n(&g_vm_page_bitmap[p1 >> 3], __ATOMIC_ACQUIRE) >> (p1 & 7)) & 1);
+}
+static unsigned long long s_gs_c[3], s_gs_n, s_gs_x[3];
+static __attribute__((noinline, cold)) void spu_gs_note(unsigned long long a, unsigned long long b, unsigned long long c)
+{
+    __atomic_add_fetch(&s_gs_c[0], a, __ATOMIC_RELAXED); __atomic_add_fetch(&s_gs_c[1], b, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_gs_c[2], c, __ATOMIC_RELAXED);
+    const unsigned long long n = __atomic_add_fetch(&s_gs_n, 1, __ATOMIC_RELAXED);
+    if ((n & ((1u << 20) - 1)) == 0)
+        fprintf(stderr, "[getsync] %llu GETs, TSC cycles a GET: checks + fields %.0f, command %.0f (set-up %.0f, copy %.0f, notes %.0f), tag update %.0f\n", n,
+                (double)s_gs_c[0] / (double)n, (double)s_gs_c[1] / (double)n, (double)s_gs_x[0] / (double)n, (double)s_gs_x[1] / (double)n,
+                (double)s_gs_x[2] / (double)n, (double)s_gs_c[2] / (double)n);
+    if ((n & ((1u << 20) - 1)) == 0 && s_gs_o[2])
+        fprintf(stderr, "[getsync] overlay note (all GETs that reach the lean part): fast test %.0f, lean part %.0f cycles (%llu)\n",
+                (double)s_gs_o[0] / (double)s_gs_o[2], (double)s_gs_o[1] / (double)s_gs_o[2], s_gs_o[2]);
+}
+int spu_native_get_sync(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t tagw)
+{
+    if (__builtin_expect(s_gs_tsc < 0, 0)) {
+        const char* e = getenv("PS3_SPU_GETSYNC_TSC"); s_gs_lean = !((e = getenv("PS3_SPU_GETSYNC_LEAN")) && e[0] == '0');
+        e = getenv("PS3_SPU_GETSYNC_TSC"); s_gs_tsc = e && e[0] == '1';
+    }
+    const unsigned long long t0 = s_gs_tsc ? __builtin_ia32_rdtsc() : 0;
+    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) || g_spu_wrch_inline <= 0 || g_spu_rdch_inline <= 0 ||
+        __atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) <= 0 || ctx->event_mask || ctx->irq_saved ||
+        __atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) || (tagw & 0x3Fu) >= 32u)
+        return 0;
+#ifdef CP1_DIAG   /* (cp1) runtime/diag/cp1_census.c */
+    { extern volatile int g_cp1_dma; extern void cp1_dma(spu_context*, uint32_t, uint64_t, uint32_t, uint32_t);
+      if (__builtin_expect(g_cp1_dma, 0)) cp1_dma(ctx, lsa, ea, size, MFC_GET_CMD); }
+#endif
+    ctx->int_enable = 0;
+    ctx->mfc_lsa = lsa;
+    ctx->mfc_eal = ea;
+    ctx->mfc_size = size;
+    ctx->mfc_tag = tagw & 0x1Fu;
+    const unsigned long long t1 = s_gs_tsc ? __builtin_ia32_rdtsc() : 0;
+    /* The command. With PS3_SPU_GETSYNC_TSC=1 (measurement only) it is spu_wrch_cmd_fast -> spu_mfc_cmd_fast ->
+     * mfc_do_transfer -> mfc_do_transfer_lean's GET written out here, the same steps in the same order, so its parts
+     * can be timed (set-up, copy, overlay note + tag); anything that path would do differently (the DMA statistics, a
+     * policy module or image 2, PS3_SPU_DMA_FAST / LEAN off, an LS watch, a transfer mfc_do_transfer_lean rejects or
+     * fails, an EA range the committed-page bitmap does not know) goes through spu_wrch_cmd_fast. Measured the same
+     * as the call (468 vs 460 cycles a GET), so the default is the call. */
+    const uint32_t lsm = lsa & SPU_LS_MASK;
+    if (s_gs_tsc && s_gs_lean && !s_dmastat && !ctx->policy_mode && ctx->image_id != 2 && spu_dma_fast() &&
+        !__builtin_expect(g_spu_ls_watch_n != 0, 0) && size && size <= 0x4000u && !(size >= 16 && (size & 15)) &&
+        !((lsa ^ ea) & 15) && (uint64_t)lsm + size <= (uint64_t)SPU_LS_SIZE && vm_base &&
+        (uint64_t)ea + size <= 0x100000000ull && spu_gs_committed(ea, size)) {
+        spu_dbg_dma_delay();
+        mfc_engine* mfc = mfc_for(ctx);
+        if (__builtin_expect(s_fastch_fence, 0)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const uint32_t tb = 1u << (ctx->mfc_tag & 0x1F);
+        mfc->tag_completed &= ~tb;
+        uint8_t* ls_ptr = &ctx->ls[lsm];
+        { extern int g_cri_video_dma; if (ctx->image_id == 22 && size > 0x100) g_cri_video_dma = 1; }
+        const unsigned long long ta = s_gs_tsc ? __builtin_ia32_rdtsc() : 0;
+        spu_get_copy(ls_ptr, (const uint8_t*)(vm_base + ea), size);
+        const unsigned long long tb2 = s_gs_tsc ? __builtin_ia32_rdtsc() : 0;
+        SPU_EDGE_VP_AFTER_GET(ls_ptr, size);
+        spu_overlay_note_get(ctx, ea, (const uint8_t*)ls_ptr, size);
+        if (!(ctx->list_stall_mask & tb)) mfc->tag_completed |= tb;
+        if (s_gs_tsc) {
+            const unsigned long long tc = __builtin_ia32_rdtsc();
+            __atomic_add_fetch(&s_gs_x[0], ta - t1, __ATOMIC_RELAXED); __atomic_add_fetch(&s_gs_x[1], tb2 - ta, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_gs_x[2], tc - tb2, __ATOMIC_RELAXED);
+        }
+        if (__builtin_expect(s_fastch_fence, 0)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    } else
+        spu_wrch_cmd_fast(ctx, MFC_GET_CMD);
+    const unsigned long long t2 = s_gs_tsc ? __builtin_ia32_rdtsc() : 0;
+    const uint32_t mask = 1u << (tagw & 0x1Fu);
+    do {
+        ctx->mfc_tag_mask = mask;
+        spu_mfc_tagupd_do(ctx, 1u);
+    } while (ctx->mfc_tag_status != mask);
+    ctx->int_enable = 1;
+    if (__builtin_expect(s_gs_tsc, 0)) spu_gs_note(t1 - t0, t2 - t1, __builtin_ia32_rdtsc() - t2);
+    DM1_COUNT(DK_SYNC_GET, 1);
+    return 1;
+}
+
 spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
 {
+    if (image_id != 0 && !s_reg_wild && s_lookup_exact) {   /* only an entry of this image can match */
+        const spu_reg_entry* e = spu_pair_find(addr, image_id);
+        return e ? e->fn : NULL;
+    }
     /* Match the context's active image; image_id 0 (context or entry) matches
      * any, for back-compat with single-image contexts. */
     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
@@ -2836,12 +3791,40 @@ __attribute__((constructor)) static void spu_slot_verify_init(void)
 
 static void spu_job_entry_binary(spu_context* ctx, unsigned slot);   /* below the overlay sources */
 
+/* Are the `n` bytes of a module's image at local-store address `lsa`? Words that are zero in the image match anything:
+ * the module's own buffers. */
+static int spu_image_at(const spu_context* ctx, uint32_t source_ea, uint32_t lsa, uint32_t n)
+{
+    if (lsa >= SPU_LS_SIZE || n > SPU_LS_SIZE - lsa) return 0;
+    const uint8_t* ls = ctx->ls + lsa;
+    const uint8_t* orig = vm_base + source_ea;
+    for (uint32_t k = 0; k < n; k += 256) {
+        const uint32_t m = n - k < 256 ? n - k : 256;
+        if (!memcmp(orig + k, ls + k, m)) continue;
+        for (uint32_t i = k; i + 4 <= k + m; i += 4) {
+            uint32_t o, l;
+            memcpy(&o, orig + i, 4); memcpy(&l, ls + i, 4);
+            if (o && o != l) return 0;
+        }
+    }
+    return 1;
+}
+
 int spu_resident_slot_stale(spu_context* ctx, unsigned slot, uint32_t pc)
 {
     if (!g_spu_slot_verify) return 0;
     const uint32_t lsa = ctx->resident_code[slot].lsa;
     const uint32_t at = (pc & SPU_LS_MASK) & ~3u;
     if (at < lsa || at + 4 > lsa + ctx->resident_code[slot].size) return 0;
+    if (ctx->resident_code[slot].reloc == SPU_CODE_MOVED) {
+        /* No GET reports what the SPU copies over it, and these modules open their functions with the same words: the
+         * whole image is compared, and a slot whose module is gone is freed. */
+        if (spu_image_at(ctx, ctx->resident_code[slot].source_ea, lsa, ctx->resident_code[slot].size)) return 0;
+        ctx->resident_code[slot].image_id = 0;
+        ctx->ib_gen++;
+        ctx->slot_gen++;
+        return 1;
+    }
     if (at == lsa && ctx->resident_code[slot].reloc) spu_job_entry_binary(ctx, slot);   /* may re-point the slot */
     const uint8_t* orig = vm_base + ctx->resident_code[slot].source_ea + (at - lsa);
     if (!memcmp(ctx->ls + at, orig, 4)) return 0;
@@ -2900,10 +3883,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
  * the image id its lifted functions were registered under. The MFC GET path
  * marks that overlay resident in the streaming context; dispatch retries a
  * primary-image miss against the resident overlay's registry. */
-typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; uint32_t lift_lsa; int reloc;
-                 int small_sig; /* (inF1 port) a relocatable blob known by its 16-byte header: a GET of >= 16 bytes may match */
-               } spu_ovl_src;
-static int s_ovl_any_small_sig;   /* any small_sig source registered: the >= 512-byte signature gates admit 16 */
+typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; uint32_t span; uint32_t lift_lsa; int reloc; } spu_ovl_src;
 static void ovl_summary_invalidate(void);
 /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
  * the same job code buffer at LS 0x4000, dispatched by content signature). */
@@ -2972,38 +3952,7 @@ void spu_overlay_register_region_reloc(uint32_t content_ea, uint32_t span, int i
         s_ovl_src[s_ovl_src_count - 1].reloc = 1;
         s_reloc_img[image_id] = 1;
         __atomic_add_fetch(&g_spu_reg_gen, 1, __ATOMIC_RELEASE);
-    }
-}
-
-/* (inF1 port) A relocatable code region known by its first 16 bytes instead of its guest address.
- * inFamous 1 copies its WWS plugin blobs from the EBOOT into the heap and DMAs each use in pieces --
- * the 0x30-byte header first, then the body -- to a different local-store address every time, so no
- * GET ever comes from the registered EBOOT address. The header GET (>= 16 bytes, signature match)
- * makes the lift resident at the LS address the header landed on; the lift is the blob lifted at LS 0
- * with its header (spu_lifter --relocatable), so that address is its code base. The slot's source is
- * the GET's own EA (the heap copy), so the body GET that continues it does not evict it. */
-void spu_overlay_register_sig(const uint8_t sig[16], int image_id);
-void spu_overlay_register_region_reloc_sig(const uint8_t sig[16], uint32_t content_ea, uint32_t span, int image_id)
-{
-    if (image_id <= 0 || image_id >= 4096 || !span || span > SPU_LS_SIZE) return;
-    const int before = s_ovl_src_count;
-    spu_overlay_register_sig(sig, image_id);
-    if (s_ovl_src_count == before + 1) {
-        spu_ovl_src* o = &s_ovl_src[s_ovl_src_count - 1];
-        /* The slot's source bytes are the blob in the EBOOT, not the GET's address: inF1's heap holds a table
-         * of the plugins' 0x30-byte headers (a header GET from there is followed by the body from elsewhere),
-         * so the bytes after the header in the heap are the next header, and judging the body GET against
-         * them evicted every plugin before it ran. */
-        o->src_ea = content_ea;
-        o->span = span;
-        o->reloc = 1;
-        o->small_sig = 1;
-        s_ovl_any_small_sig = 1;
-        s_reloc_img[image_id] = 1;
-        fprintf(stderr, "[spu-ovl] reloc-sig image %d registered: span 0x%X, sig %02X%02X%02X%02X.. (source %d of %d)\n",
-                image_id, span, sig[0], sig[1], sig[2], sig[3], s_ovl_src_count, SPU_OVL_SRC_MAX);
-        ovl_summary_invalidate();
-        __atomic_add_fetch(&g_spu_reg_gen, 1, __ATOMIC_RELEASE);
+        spu_api_epoch_renew();   /* (jw3) */
     }
 }
 
@@ -3080,7 +4029,7 @@ static unsigned s_stack_reset_count;
  * only on a hit. The call itself, on every dispatch and drain step, was the
  * single hottest SPU leaf in a New Marais profile (~6% of SPU samples) for a
  * check that almost never matches. */
-PS3_MV_DEF(uint8_t, g_spu_stack_reset_hint, [1024], )   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
+PS3_MV_DEF(uint8_t, g_spu_stack_reset_hint, [SPU_HINT_SLOTS], )   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
 /* PS3_SPU_STACK_HINT=0: every slot set, i.e. the full check on every dispatch
  * as before the hint table (for an A/B). Live from PS3_TOGGLE_FILE: the
  * dispatchers read the table while this rewrites it, so no byte a registered
@@ -3088,29 +4037,39 @@ PS3_MV_DEF(uint8_t, g_spu_stack_reset_hint, [1024], )   /* (slim split) the game
  * on clears the others and (re)sets the owned ones. */
 static uint32_t s_replaced_pc[32];      /* spu_replace_function's addresses: their hint bytes stay set */
 static unsigned s_replaced_n;
+/* (jw2) an entry's slot (SPU_HINT_IDX); PS3_SPU_HINT_WIDE=0: also its three aliases mod 1024, i.e. exactly the PCs the
+ * 1024-slot table sent to the full check (spu_context.h) */
+static int s_hint_wide = -1;
+static void spu_hint_mark(uint8_t* t, uint32_t addr)
+{
+    if (s_hint_wide < 0) { const char* e = getenv("PS3_SPU_HINT_WIDE"); s_hint_wide = !(e && e[0] == '0'); }
+    const uint32_t i = SPU_HINT_IDX(addr & SPU_LS_MASK);
+    if (s_hint_wide) { t[i] = 1; return; }
+    for (uint32_t k = i & 1023u; k < SPU_HINT_SLOTS; k += 1024u) t[k] = 1;
+}
 static void spu_stack_hint_set(int id, int on)
 {
     (void)id;
     if (!on) { memset(g_spu_stack_reset_hint, 1, sizeof g_spu_stack_reset_hint); return; }
-    uint8_t own[1024] = { 0 };
+    uint8_t own[SPU_HINT_SLOTS] = { 0 };
     for (unsigned i = 0; i < s_stack_reset_count; ++i)
-        own[(s_stack_reset[i].entry >> 2) & 1023u] = 1;
+        spu_hint_mark(own, s_stack_reset[i].entry);
     for (unsigned i = 0; i < s_replaced_n; ++i)
-        own[(s_replaced_pc[i] >> 2) & 1023u] = 1;
-    for (unsigned i = 0; i < 1024u; ++i) g_spu_stack_reset_hint[i] = own[i];
+        spu_hint_mark(own, s_replaced_pc[i]);
+    for (unsigned i = 0; i < SPU_HINT_SLOTS; ++i) g_spu_stack_reset_hint[i] = own[i];
 }
 static void spu_replaced_hint_note(uint32_t addr)
 {
     addr &= SPU_LS_MASK;
     if (s_replaced_n < 32) s_replaced_pc[s_replaced_n++] = addr;
-    g_spu_stack_reset_hint[(addr >> 2) & 1023u] = 1;
+    spu_hint_mark(g_spu_stack_reset_hint, addr);
 }
 void spu_register_stack_reset_entry(uint32_t entry, int image_id)
 {
     if (s_stack_reset_count < 16) {
         s_stack_reset[s_stack_reset_count].entry = entry & SPU_LS_MASK;
         s_stack_reset[s_stack_reset_count++].image_id = image_id;
-        g_spu_stack_reset_hint[((entry & SPU_LS_MASK) >> 2) & 1023u] = 1;
+        spu_hint_mark(g_spu_stack_reset_hint, entry);
         ps3_toggle_watch(PS3T_SPU_STACK_HINT, spu_stack_hint_set);
     }
 }
@@ -3286,30 +4245,6 @@ static int16_t s_ovl_ix_ea[4096], s_ovl_ix_sig[4096], s_ovl_ix_next[SPU_OVL_SRC_
 static int16_t s_ovl_ix_lift[SPU_OVL_SRC_MAX];
 static int     s_ovl_ix_nlift;
 static inline unsigned ovl_ea_hash(uint32_t ea) { return (ea * 2654435761u) >> 20; }
-/* (inF1 port, 2026-12-05) PS3_SPU_LIFT_QBLOOM (default 1): inFamous 1's eight fixed-address SPU images cover LS
- * 0x80..0x1ED50, so nearly every job GET reached the full function and had its head compared with all eight
- * (ovl_try_source + note_get ~6% of SPU time in a crowd). A fixed lift can hit only if the first 16 bytes of its
- * overlap with the GET equal its image there; for a 16-aligned GET of >= 16 bytes that starts inside or past the
- * lift's start that is the GET's own first quadword. Per LS quadword: one bit (of 64) per hash of every lift's
- * image quadword at that address. A GET whose first quadword's bit is clear can be hit by no lift that starts at
- * or below it; a lift starting inside the GET is still tried the old way. The verdict is the old one. */
-static uint64_t s_lift_qbloom[SPU_LS_SIZE / 16];
-static uint32_t s_lift_starts[8]; static int s_lift_nstarts;   /* distinct lift_lsa; > 8 = filter off */
-static int s_lift_qbloom_ok;
-static inline unsigned lift_q_hash(const uint8_t* q)
-{
-    uint64_t a, b; memcpy(&a, q, 8); memcpy(&b, q + 8, 8);
-    uint64_t h = (a ^ (b * 0x9E3779B97F4A7C15ull)) * 0xC2B2AE3D27D4EB4Full;
-    return (unsigned)(h >> 58);
-}
-/* 1 = no fixed lift can hit this GET (exact); 0 = maybe */
-static inline int lift_qbloom_rejects(const uint8_t* ls, uint32_t lsa, uint32_t size)
-{
-    if (!s_lift_qbloom_ok || size < 16 || (lsa & 15) || (size & 15) || lsa + size > SPU_LS_SIZE) return 0;
-    for (int i = 0; i < s_lift_nstarts; i++)
-        if (s_lift_starts[i] > lsa && s_lift_starts[i] < lsa + size) return 0;
-    return !(s_lift_qbloom[lsa >> 4] & (1ull << lift_q_hash(ls)));
-}
 /* One builder at a time: the first GETs arrive on every SPU thread at once, and two
  * threads prepending the same source to a chain made it point at itself (a replay
  * crashed in the walk, 2026-11-08). Readers use the chains only once s_ovl_summary_n
@@ -3354,33 +4289,33 @@ static void ovl_summary_build(int n)
         }
     }
     s_ovl_lift_lo = lo; s_ovl_lift_hi = hi;
-    {   const char* e = getenv("PS3_SPU_LIFT_QBLOOM");
-        int ok = !(e && e[0] == '0') && vm_base != NULL;
-        s_lift_qbloom_ok = 0; s_lift_nstarts = 0;
-        memset(s_lift_qbloom, 0, sizeof s_lift_qbloom);
-        for (int i = 0; ok && i < n; i++) {
-            const spu_ovl_src* o = &s_ovl_src[i];
-            if (!o->lift_lsa) continue;
-            if ((o->lift_lsa & 15) || (o->span & 15) || o->lift_lsa + o->span > SPU_LS_SIZE) { ok = 0; break; }
-            int known = 0;
-            for (int k = 0; k < s_lift_nstarts; k++) known |= s_lift_starts[k] == o->lift_lsa;
-            if (!known) { if (s_lift_nstarts >= 8) { ok = 0; break; } s_lift_starts[s_lift_nstarts++] = o->lift_lsa; }
-            const uint8_t* img = vm_base + o->src_ea;
-            for (uint32_t off = 0; off < o->span; off += 16)
-                s_lift_qbloom[(o->lift_lsa + off) >> 4] |= 1ull << lift_q_hash(img + off);
-        }
-        s_lift_qbloom_ok = ok;
-        { static int _n; if (PS3_LOG_FIRST(_n, 2))
-            fprintf(stderr, "[spu-ovl] lift quadword filter %s (%d lift starts)\n", ok ? "on" : "off", s_lift_nstarts); } }
     __atomic_store_n(&s_ovl_summary_n, n, __ATOMIC_RELEASE);
 }
 static void ovl_summary_invalidate(void) { __atomic_store_n(&s_ovl_summary_n, -1, __ATOMIC_RELEASE); }
-static inline int ovl_cannot_match(uint32_t ea, const uint8_t* ls, uint32_t lsa, uint32_t size)
+/* (cpu-big-bites, 2026-12-04) PS3_SPU_OVL_JOBLIFT=0|1 (default 0): whether the native job runner's host SPUs (image
+ * 199, libs/spurs/wws_native.c) try the fixed-address lifts at every GET. Those lifts are raw-SPU / task images (LS
+ * 0x80..0x18570 and 0x3000..0xC350 cover most of local store), so every input GET of every job went through the
+ * candidates' head compares (ovl_try_source + note_get ~2-3% of the job pool's time at m08, ~1000 jobs a frame).
+ * A WWS job never branches into a raw-SPU image: its code is the job module the runner matches at dispatch
+ * (spu_overlay_match_sig) and the overlays it streams (address / signature sources, still tried). */
+static int s_ovl_joblift = -1;
+static inline int ovl_lifts_for(const spu_context* ctx)
+{
+    if (ctx->image_id != 199) return 1;
+    int v = __atomic_load_n(&s_ovl_joblift, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_SPU_OVL_JOBLIFT");
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&s_ovl_joblift, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static inline int ovl_cannot_match(uint32_t ea, const uint8_t* ls, uint32_t lsa, uint32_t size, int lifts)
 {
     const int n = s_ovl_src_count;
     if (__atomic_load_n(&s_ovl_summary_n, __ATOMIC_ACQUIRE) != n) ovl_summary_rebuild(n);
     const int lean = g_spu_dma_lean;
-    if (size >= 512 || (s_ovl_any_small_sig && size >= 16)) {   /* a signature could match */
+    if (size >= 512) {                                       /* a signature could match */
         if (!lean) return 0;
         uint32_t w; memcpy(&w, ls, 4);
         const unsigned hs = ovl_ea_hash(w);
@@ -3388,8 +4323,7 @@ static inline int ovl_cannot_match(uint32_t ea, const uint8_t* ls, uint32_t lsa,
     }
     const unsigned h = ovl_ea_hash(ea);
     if (s_ovl_ea_bits[h >> 6] & (1ull << (h & 63))) return 0; /* an address source could */
-    if (lsa < s_ovl_lift_hi && lsa + size > s_ovl_lift_lo &&
-        !lift_qbloom_rejects(ls, lsa, size)) {           /* a fixed lift could */
+    if (lifts && lsa < s_ovl_lift_hi && lsa + size > s_ovl_lift_lo) { /* a fixed lift could */
         if (!lean || !size) return 0;
         for (uint32_t pg = lsa >> 10; pg <= ((lsa + size - 1) >> 10) && pg < 256; pg++)
             if (s_ovl_lift_pages[pg >> 6] & (1ull << (pg & 63))) return 0;
@@ -3418,26 +4352,69 @@ static __attribute__((noinline, cold)) int spu_ovl_fast_init(void)
     return on;
 }
 
-/* (inF1 port) sees every GET after its copy and may change the bytes in LS (inf1_mloop.c: the frame's view of the scene) */
-void (*g_spu_get_probe)(uint32_t ea, uint8_t* ls, uint32_t lsa, uint32_t size);
+/* (cq1, 2026-11-25) PS3_SPU_OVL_LEAN (default 1; 0 = the full function for every GET the fast test lets through, as
+ * before; 2 = check mode): the common case of the full function, written out. A GET that overlaps no resident span
+ * but lands on a page a fixed-address lift covers (the raw-SPU image 2's lift spans LS 0x80..0x18570, so nearly every
+ * job's GET into low local store) went to spu_overlay_note_get_full: its diagnostics' checks, the slot loop (nothing
+ * to do: no span overlaps), ovl_cannot_match again, a candidate list of every lift source plus the address chain, an
+ * insertion sort, ovl_try_source per candidate and gm_equal's head compare (a copy into a buffer and bcmp) -- ~330
+ * TSC cycles a GET measured on job 220's window GETs. Here, when the address chain and (for a GET of 512 bytes or
+ * more) the signature chain of the GET are empty, the candidates are the lift sources alone, already in table order;
+ * each is tried with ovl_try_source's own first tests (the LS overlap, its length rule, the 16-byte head compare,
+ * done as two 8-byte loads per side): a source whose head differs cannot hit, and ovl_try_source then returns 0
+ * with no effect. If every lift source misses so, the GET has no effect, as in the full function; anything else
+ * (a chain not empty, a head that matches, an overlap shorter than 16 bytes, the index being rebuilt, PS3_SPU_OVL_HEAD
+ * or PS3_SPU_OVL_INDEX off, SPU_GET_RANGE set) goes to the full function, which then does everything as before.
+ * Check mode: the lean verdict, then the full function anyway; a "no effect" verdict whose full run changed the
+ * context's resident spans, resident_ovl or ib_gen is counted and printed (the full run's effects stand). */
+static int s_ovl_lean = -1;
+static unsigned long long s_ovl_lean_fall, s_ovl_lean_chk, s_ovl_lean_bad;
+static inline int ovl_index_on(void);
+static inline int ovl_head_on(void);
+static __attribute__((noinline, cold)) int ovl_lean_init(void)
+{
+    const char* e = getenv("PS3_SPU_OVL_LEAN");
+    /* native/all 2026-12-12: default off in inFAMOUS 2 (one of thirteen switches that were on together when a cutscene
+     * stuck once). On for the other title: ovl_note_lean writes nothing, and it answers "no effect" only where
+     * ovl_try_source would return 0 for every source it could be asked about: a fixed lift that does not match in its
+     * first 16 bytes cannot match whole, and the address / signature chains are empty. A GET that brings a lift's code
+     * matches those 16 bytes and goes to the full function; one over a resident span never comes here.
+     * In inFAMOUS the fixed lifts cover LS 0x80..0x1ED50, so nearly every GET of every job is this case. */
+    int v = !e ? !PS3_TITLE_INF2 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+    if (getenv("SPU_GET_RANGE")) v = 0;
+    fprintf(stderr, "[spu-ovl] lean GET note (PS3_SPU_OVL_LEAN): %s\n", v == 2 ? "check mode (the full function runs too)" : v ? "on" : "off");
+    __atomic_store_n(&s_ovl_lean, v, __ATOMIC_RELAXED);
+    return v;
+}
+/* 1 = this GET has no effect on the overlay state (decided exactly), 0 = ask the full function */
+static inline int ovl_note_lean(uint32_t ea, const uint8_t* ls, uint32_t lsa, uint32_t size, int lifts)
+{
+    const int n_now = s_ovl_src_count;
+    if (!ovl_index_on() || !ovl_head_on() || __atomic_load_n(&s_ovl_summary_n, __ATOMIC_ACQUIRE) != n_now) return 0;
+    if (s_ovl_ix_ea[ovl_ea_hash(ea)] >= 0) return 0;
+    if (size >= 512) { uint32_t w; memcpy(&w, ls, 4); if (s_ovl_ix_sig[ovl_ea_hash(w)] >= 0) return 0; }
+    const int nl = lifts ? s_ovl_ix_nlift : 0;   /* (mg64) no fixed lift for this image: the full function tries none either */
+    for (int k = 0; k < nl; k++) {
+        const int i = s_ovl_ix_lift[k];
+        if (i < 0 || i >= n_now) return 0;
+        const spu_ovl_src* o = &s_ovl_src[i];
+        const uint32_t lo = lsa > o->lift_lsa ? lsa : o->lift_lsa;
+        const uint32_t hi = (lsa + size) < (o->lift_lsa + o->span) ? (lsa + size) : (o->lift_lsa + o->span);
+        if (!(lo < hi && (hi - lo >= 128 || hi - lo == size))) continue;   /* ovl_try_source: hit = 0, no effect */
+        if (hi - lo < 16) return 0;
+        const uint8_t* g = vm_base + o->src_ea + (lo - o->lift_lsa);
+        const uint8_t* l = ls + (lo - lsa);
+        uint64_t g0, g1, l0, l1;
+        g0 = gm_load64(g); g1 = gm_load64(g + 8);
+        memcpy(&l0, l, 8); memcpy(&l1, l + 8, 8);
+        if (g0 == l0 && g1 == l1) return 0;                                  /* the head matches: the full test decides */
+    }
+    return 1;
+}
+
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
-    if (__builtin_expect(g_spu_get_probe != 0, 0)) g_spu_get_probe(ea, (uint8_t*)ls, (uint32_t)(ls - ctx->ls), size);
-    /* SPU_RELOC_PROBE=1 (inF1 port, diagnostic): a GET whose first 16 bytes are the start of a registered
-     * relocatable region -- from which EA it came and where it landed. A region registered by its EBOOT
-     * address is only made resident by a GET from that address; a title that copies the blob elsewhere
-     * first loads the same bytes from another EA, and the lift never becomes resident. */
-    { static int probe = -1; if (__builtin_expect(probe < 0, 0)) probe = getenv("SPU_RELOC_PROBE") ? 1 : 0;
-      if (probe && size >= 16 && vm_base) {
-          for (unsigned i = 0; i < s_ovl_src_count; i++) {
-              if (!s_ovl_src[i].reloc || memcmp(vm_base + s_ovl_src[i].src_ea, ls, 16) != 0) continue;
-              static int n; if (PS3_LOG_FIRST(n, 120))
-                  fprintf(stderr, "[reloc-probe] img=%d GET ea=0x%08X size=0x%X -> LS 0x%05X matches reloc image %d "
-                                  "(registered at ea 0x%08X)%s\n", ctx->image_id, ea, size, (uint32_t)(ls - ctx->ls),
-                          s_ovl_src[i].image_id, s_ovl_src[i].src_ea, ea == s_ovl_src[i].src_ea ? "" : "  <-- OTHER EA");
-              break;
-          }
-      } }
+    DM1_COUNT(DK_GETS, 1); DM1_COUNT(DK_GET_BYTES, size);
     int fast = __atomic_load_n(&s_ovl_fast, __ATOMIC_RELAXED);
     if (__builtin_expect(fast < 0, 0)) fast = spu_ovl_fast_init();
     if (fast) {
@@ -3471,8 +4448,41 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             const uint32_t end = base + ctx->resident_code[slot].size;
             if (lsa < end && lsa + size > base) { overlap = 1; break; }
         }
-        if (!overlap && ovl_cannot_match(ea, ls, lsa, size)) return;
+        const unsigned long long tq0 = s_gs_tsc > 0 ? __builtin_ia32_rdtsc() : 0;
+        const int lifts = ovl_lifts_for(ctx);   /* (mg64) v0.6.4: image 199 tries no fixed lift */
+        if (!overlap && ovl_cannot_match(ea, ls, lsa, size, lifts)) return;
+        if (!overlap) {
+            int lean = __atomic_load_n(&s_ovl_lean, __ATOMIC_RELAXED);
+            if (__builtin_expect(lean < 0, 0)) lean = ovl_lean_init();
+            if (lean == 1) {
+                const unsigned long long tq1 = s_gs_tsc > 0 ? __builtin_ia32_rdtsc() : 0;
+                const int v = ovl_note_lean(ea, ls, lsa, size, lifts);
+                if (s_gs_tsc > 0) { const unsigned long long tq2 = __builtin_ia32_rdtsc();
+                    __atomic_add_fetch(&s_gs_o[0], tq1 - tq0, __ATOMIC_RELAXED); __atomic_add_fetch(&s_gs_o[1], tq2 - tq1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&s_gs_o[2], 1, __ATOMIC_RELAXED); }
+                if (v) return;
+            } else if (lean == 2) {
+                const int v = ovl_note_lean(ea, ls, lsa, size, lifts);
+                if (v) {
+                    static _Thread_local unsigned char before[sizeof ctx->resident_code];
+                    memcpy(before, ctx->resident_code, sizeof ctx->resident_code);
+                    const int ovl0 = ctx->resident_ovl; const uint32_t gen0 = (uint32_t)ctx->ib_gen;
+                    spu_overlay_note_get_full(ctx, ea, ls, size);
+                    const int bad = memcmp(before, ctx->resident_code, sizeof ctx->resident_code) ||
+                                    ctx->resident_ovl != ovl0 || (uint32_t)ctx->ib_gen != gen0;
+                    const unsigned long long c = __atomic_add_fetch(&s_ovl_lean_chk, 1, __ATOMIC_RELAXED);
+                    if (bad && __atomic_add_fetch(&s_ovl_lean_bad, 1, __ATOMIC_RELAXED) <= 8)
+                        fprintf(stderr, "[spu-ovl] lean CHECK: the full function changed the overlay state for GET ea=0x%08X lsa=0x%05X size=%u\n", ea, lsa, size);
+                    if ((c & ((1u << 20) - 1)) == 0)
+                        fprintf(stderr, "[spu-ovl] lean check: %llu GETs decided 'no effect', %llu differ; %llu sent to the full function\n",
+                                c, s_ovl_lean_bad, s_ovl_lean_fall);
+                    return;
+                }
+                __atomic_add_fetch(&s_ovl_lean_fall, 1, __ATOMIC_RELAXED);
+            }
+        }
     }
+    DM1_COUNT(DK_OVL_FULL, 1);
     spu_overlay_note_get_full(ctx, ea, ls, size);
 }
 
@@ -3501,6 +4511,24 @@ static inline int ovl_index_on(void)
  * non-zero image word differs) is reclaimed for the new span: that code cannot
  * run from its slot any more anyway. PS3_SPU_SLOT_RECLAIM=0 = the old refusal. */
 static ps3_lim s_lim_slots   = PS3_LIM_INIT("spu_code_slots", SPU_RESIDENT_CODE_SLOTS);
+/* PS3_SPU_CODE_SLOTS=<n>: how many of the SPU_RESIDENT_CODE_SLOTS a context hands out (default all) */
+static int s_slot_cap = -1;
+static __attribute__((noinline, cold)) int spu_slot_cap_init(void)
+{
+    const char* e = getenv("PS3_SPU_CODE_SLOTS");
+    int n = e ? atoi(e) : SPU_RESIDENT_CODE_SLOTS;
+    if (n < 1 || n > SPU_RESIDENT_CODE_SLOTS) n = SPU_RESIDENT_CODE_SLOTS;
+    s_lim_slots.cap = n;
+    fprintf(stderr, "[spu] resident code slots: %d per SPU context (of %d; PS3_SPU_CODE_SLOTS=16 = before)\n",
+            n, SPU_RESIDENT_CODE_SLOTS);
+    __atomic_store_n(&s_slot_cap, n, __ATOMIC_RELAXED);
+    return n;
+}
+static inline unsigned spu_slot_cap(void)
+{
+    const int v = __atomic_load_n(&s_slot_cap, __ATOMIC_RELAXED);
+    return (unsigned)(__builtin_expect(v > 0, 1) ? v : spu_slot_cap_init());
+}
 static ps3_lim s_lim_reclaim = PS3_LIM_INIT("spu_slot_reclaims", 0);
 static int spu_slot_reclaim_on(void)
 {
@@ -3520,6 +4548,84 @@ static int spu_slot_dead(const spu_context* ctx, unsigned slot)
         if (o && o != l) return 1;
     }
     return 0;
+}
+
+/* A position-independent module that SPU code moved: a job streams the module to one place and copies it to another
+ * inside local store, so no GET says where it runs (inFAMOUS 1's skinning job stacks three of them below the top of its
+ * buffer; interpreting them took two thirds of the SPU time on a busy frame). A branch that finds no lift looks its
+ * target's first words up among the entries of the relocatable modules; the module whose whole image is there becomes
+ * resident at that address. PS3_SPU_ADOPT_MOVED=0 leaves such code to the interpreter. */
+#define MOVED_ENTRIES 4096u   /* a power of two, at least twice the entries */
+static struct { uint64_t head; uint32_t off; int src; } s_moved[MOVED_ENTRIES];   /* src + 1; 0 = empty */
+static int s_moved_state = 0;   /* 0 = not built, 1 = being built, 2 = ready, 3 = off */
+static inline uint32_t moved_slot(uint64_t head) { return (uint32_t)((head * 0x9E3779B97F4A7C15ull) >> 52) & (MOVED_ENTRIES - 1); }
+
+static __attribute__((noinline, cold)) int moved_index_build(void)
+{
+    int idle = 0;
+    if (!__atomic_compare_exchange_n(&s_moved_state, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return idle;
+    const char* e = getenv("PS3_SPU_ADOPT_MOVED");
+    unsigned n = 0;
+    if (!(e && e[0] == '0') && g_spu_slot_verify)
+        for (int i = 0; i < s_ovl_src_count; ++i) {
+            const spu_ovl_src* o = &s_ovl_src[i];
+            if (!o->reloc || o->has_sig || !o->span) continue;
+            for (uint32_t off = 0; off + 8 <= o->span && n < MOVED_ENTRIES / 2; off += 4) {
+                if (!spu_lookup(off, o->image_id)) continue;
+                uint64_t head;
+                memcpy(&head, vm_base + o->src_ea + off, 8);
+                uint32_t at = moved_slot(head);
+                while (s_moved[at].src) at = (at + 1) & (MOVED_ENTRIES - 1);
+                s_moved[at].head = head; s_moved[at].off = off; s_moved[at].src = i + 1;
+                n++;
+            }
+        }
+    __atomic_store_n(&s_moved_state, n ? 2 : 3, __ATOMIC_RELEASE);
+    return n ? 2 : 3;
+}
+
+static spu_lifted_fn spu_adopt_moved(spu_context* ctx, uint32_t pc)
+{
+    int state = __atomic_load_n(&s_moved_state, __ATOMIC_ACQUIRE);
+    if (!state) state = moved_index_build();
+    if (state != 2 || pc + 8 > SPU_LS_SIZE) return NULL;
+    uint64_t head;
+    memcpy(&head, ctx->ls + pc, 8);
+    for (uint32_t at = moved_slot(head); s_moved[at].src; at = (at + 1) & (MOVED_ENTRIES - 1)) {
+        if (s_moved[at].head != head || s_moved[at].off > pc) continue;
+        const spu_ovl_src* o = &s_ovl_src[s_moved[at].src - 1];
+        const uint32_t lsa = pc - s_moved[at].off;
+        if ((lsa & 15u) || !spu_image_at(ctx, o->src_ea, lsa, o->span)) continue;
+        /* its bytes are there, so no other span is any more */
+        int use = -1;
+        const unsigned cap = spu_slot_cap();
+        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
+            if (ctx->resident_code[slot].image_id && lsa < ctx->resident_code[slot].lsa + ctx->resident_code[slot].size &&
+                ctx->resident_code[slot].lsa < lsa + o->span)
+                ctx->resident_code[slot].image_id = 0;
+            if (!ctx->resident_code[slot].image_id && use < 0 && slot < cap) use = (int)slot;
+        }
+        for (unsigned slot = 0; use < 0 && slot < cap; ++slot)
+            if (spu_slot_dead(ctx, slot)) use = (int)slot;
+        if (use < 0) {
+            ps3_lim_full(&s_lim_slots, "no free resident code span for moved image %d (SPU img %d): it runs "
+                         "on the interpreter", o->image_id, ctx->image_id);
+            return NULL;
+        }
+        ctx->resident_code[use].lsa = lsa;
+        ctx->resident_code[use].size = o->span;
+        ctx->resident_code[use].source_ea = o->src_ea;
+        ctx->resident_code[use].image_id = o->image_id;
+        ctx->resident_code[use].reloc = SPU_CODE_MOVED;
+        ctx->code_base = lsa;
+        ctx->ib_gen++;
+        ctx->slot_gen++;
+        { static int _n = 0; if (PS3_LOG_FIRST(_n, 12))
+            fprintf(stderr, "[spu-ovl] img=%d moved module 0x%08X found at LS 0x%05X+0x%X: image %d (slot %d, pc 0x%05X)\n",
+                    ctx->image_id, o->src_ea, lsa, o->span, o->image_id, use, pc); }
+        return (spu_lifted_fn)spu_lookup(s_moved[at].off, o->image_id);
+    }
+    return NULL;
 }
 
 /* PS3_SPU_OVL_HEAD (default 1; 0 = the full compare only): a fixed-address
@@ -3546,17 +4652,15 @@ static inline int ovl_head_on(void)
 /* One overlay source tried against a GET (the body of note_get's walk): 1 = it
  * hit (the GET is handled, note_get returns), 0 = try the next source. ea and lsa
  * are the GET's; a fixed-address lift that hits re-points them before it returns. */
+int spu_overlay_match_sig(const uint8_t hdr[16]);
 static int ovl_try_source(spu_context* ctx, const spu_ovl_src* o, uint32_t ea, uint32_t lsa,
                           const uint8_t* ls, uint32_t size)
 {
-    int hit = o->has_sig ? ((size >= 512 || (o->small_sig && size >= 16)) && memcmp(ls, o->sig, 16) == 0)
+    int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                          : (o->src_ea == ea);
-    if (o->small_sig && hit) {   /* (inF1 port) diagnostic: a plugin header recognised, and what became of it */
-        static int n; if (PS3_LOG_FIRST(n, 24))
-            fprintf(stderr, "[spu-ovl] reloc-sig HIT image %d: GET ea=0x%08X size=0x%X -> LS 0x%05X (span 0x%X%s)\n",
-                    o->image_id, ea, size, lsa, o->span, lsa + o->span > SPU_LS_SIZE ? ", PAST THE END OF LS" : "");
-    }
     if (o->lift_lsa) {
+        /* A program that is a job module as well (inFAMOUS: the four sound programs) is recorded and counted as that one */
+        if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_overlay_match_sig(vm_base + o->src_ea) >= 200) return 0;
         /* Fixed-address lift: resident when its own bytes land at its address. */
         const uint32_t lo = lsa > o->lift_lsa ? lsa : o->lift_lsa;
         const uint32_t hi = (lsa + size) < (o->lift_lsa + o->span) ? (lsa + size) : (o->lift_lsa + o->span);
@@ -3581,13 +4685,14 @@ static int ovl_try_source(spu_context* ctx, const spu_ovl_src* o, uint32_t ea, u
         if (o->span) {
             if (lsa + o->span > SPU_LS_SIZE) return 1;
             int use = -1, busy = 0;
+            const unsigned cap = spu_slot_cap();
             for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
                 if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa)
                     { busy++; continue; }
-                if (use < 0) use = (int)slot;
+                if (use < 0 && slot < cap) use = (int)slot;
             }
             if (use < 0 && spu_slot_reclaim_on()) {
-                for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+                for (unsigned slot = 0; slot < cap; ++slot)
                     if (spu_slot_dead(ctx, slot)) { use = (int)slot; busy--; break; }
                 if (use >= 0) ps3_lim_add(&s_lim_reclaim, 1);
             }
@@ -3596,12 +4701,11 @@ static int ovl_try_source(spu_context* ctx, const spu_ovl_src* o, uint32_t ea, u
                  slot < SPU_RESIDENT_CODE_SLOTS; slot = SPU_RESIDENT_CODE_SLOTS) {
                 ctx->resident_code[slot].lsa = lsa;
                 ctx->resident_code[slot].size = o->span;
-                /* (inF1 port) a header-signature blob is judged against its EBOOT bytes (see
-                 * spu_overlay_register_region_reloc_sig); every other source keeps the GET's address */
-                ctx->resident_code[slot].source_ea = (o->small_sig && o->src_ea) ? o->src_ea : ea;
+                ctx->resident_code[slot].source_ea = ea;
                 ctx->resident_code[slot].image_id = o->image_id;
                 ctx->resident_code[slot].reloc = (uint32_t)o->reloc;
                 ctx->ib_gen++;
+                ctx->slot_gen++;   /* (jw3) the API memo's key */
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
                     fprintf(stderr, "[spu-ovl] img=%d code span src=0x%08X -> LS 0x%05X+0x%X resident as image %d (slot %u)\n",
                             ctx->image_id, ea, lsa, o->span, o->image_id, slot); }
@@ -3662,14 +4766,17 @@ static void spu_overlay_note_get_full(spu_context* ctx, uint32_t ea, const uint8
             /* Rewriting the span with its own bytes (a context restore, a
              * reload of the same image) leaves the lift valid. */
             if (!memcmp(ls + (lo - lsa), orig, hi - lo)) continue;
-            { static int _n = 0; if (PS3_LOG_FIRST(_n, 12))
+            { static int _n = 0, _r = 0;   /* relocatable code counts on its own: the job manager's swaps use up the first 12 */
+              if (ctx->resident_code[slot].reloc ? PS3_LOG_FIRST(_r, 12) : PS3_LOG_FIRST(_n, 12))
                 fprintf(stderr, "[spu-ovl] img=%d code span image %d evicted by GET ea=0x%08X -> LS 0x%05X size=%u\n",
                         ctx->image_id, ctx->resident_code[slot].image_id, ea, lsa, size); }
             ctx->resident_code[slot].image_id = 0;
             ctx->ib_gen++;
+            ctx->slot_gen++;   /* (jw3) */
         }
     }
-    if (ovl_cannot_match(ea, ls, lsa, size)) return;
+    const int lifts = ovl_lifts_for(ctx);
+    if (ovl_cannot_match(ea, ls, lsa, size, lifts)) return;
     const int n_now = s_ovl_src_count;
     if (ovl_index_on() && __atomic_load_n(&s_ovl_summary_n, __ATOMIC_ACQUIRE) == n_now) {
         /* PS3_SPU_OVL_INDEX: only the sources the GET can hit (an index being
@@ -3677,13 +4784,12 @@ static void spu_overlay_note_get_full(spu_context* ctx, uint32_t ea, const uint8
         int16_t cand[SPU_OVL_SRC_MAX]; int nc = 0;
         for (int i = s_ovl_ix_ea[ovl_ea_hash(ea)]; i >= 0 && i < n_now && nc < SPU_OVL_SRC_MAX; i = s_ovl_ix_next[i])
             cand[nc++] = (int16_t)i;
-        if (size >= 512 || (s_ovl_any_small_sig && size >= 16)) {
+        if (size >= 512) {
             uint32_t w; memcpy(&w, ls, 4);
             for (int i = s_ovl_ix_sig[ovl_ea_hash(w)]; i >= 0 && i < n_now && nc < SPU_OVL_SRC_MAX; i = s_ovl_ix_next[i])
                 cand[nc++] = (int16_t)i;
         }
-        if (!lift_qbloom_rejects(ls, lsa, size))
-            for (int k = 0; k < s_ovl_ix_nlift && nc < SPU_OVL_SRC_MAX; k++) cand[nc++] = s_ovl_ix_lift[k];
+        for (int k = 0; lifts && k < s_ovl_ix_nlift && nc < SPU_OVL_SRC_MAX; k++) cand[nc++] = s_ovl_ix_lift[k];
         if (nc >= SPU_OVL_SRC_MAX || __atomic_load_n(&s_ovl_summary_n, __ATOMIC_ACQUIRE) != n_now)
             goto walk;                  /* changed under us: the walk is always right */
         for (int a = 1; a < nc; a++) {          /* table order: the walk's first hit */
@@ -3697,7 +4803,7 @@ static void spu_overlay_note_get_full(spu_context* ctx, uint32_t ea, const uint8
     }
 walk:
     for (int i = 0; i < s_ovl_src_count; i++)
-        if (ovl_try_source(ctx, &s_ovl_src[i], ea, lsa, ls, size)) return;
+        if ((lifts || !s_ovl_src[i].lift_lsa) && ovl_try_source(ctx, &s_ovl_src[i], ea, lsa, ls, size)) return;
 }
 
 /* Match a 16-byte module header against the registered content signatures.
@@ -4141,79 +5247,6 @@ static void spu_stub_micro_set(int id, int on) { (void)id; __atomic_store_n(&s_m
 
 /* The full resolver. spu_indirect_branch (below) takes the common case itself
  * and comes here for everything else. */
-/* (inF1 port) A branch into a relocatable plugin blob whose arrival no GET recognised. inFamous 1's job 209
- * stages copies of its WWS plugins high in local store (0x31000..0x35FFF) in a way the header-signature GET
- * hook never sees (the header is not the start of any GET there), so those copies ran on the interpreter --
- * ~19% of all SPU time in a crowded street. Here, on a dispatch miss, the blob is found by its bytes: for each
- * header-signature (small_sig) relocatable source, a base b (16-aligned, pc - b < span) is accepted when the
- * 32 bytes at pc are the blob's bytes at pc - b in the EBOOT AND the first 64 body bytes (after the 0x30-byte
- * header) sit at b + 0x30. The copy then gets a resident slot as a header GET would have given it (eviction
- * by a later GET over it works as for any slot) and the lift dispatches from it. A miss that matches nothing
- * is remembered per thread (pc + first word) and re-scanned only every 256th time.
- * PS3_SPU_RELOC_LATE=0: off (the interpreter, as before). */
-static int s_reloc_late = -1;
-static __attribute__((noinline)) spu_fn spu_reloc_late_attach(spu_context* ctx)
-{
-    if (__builtin_expect(s_reloc_late < 0, 0)) {
-        const char* e = getenv("PS3_SPU_RELOC_LATE");
-        s_reloc_late = !(e && e[0] == '0');
-    }
-    const uint32_t pc = ctx->pc & SPU_LS_MASK;
-    if (!s_reloc_late || !s_ovl_any_small_sig || !vm_base || pc < 0x4000u || pc >= 0x3F000u) return NULL;
-    const uint8_t* ls = ctx->ls;
-    uint32_t w0; memcpy(&w0, ls + pc, 4);
-    if (!w0) return NULL;
-    static SPU_THREAD_LOCAL struct { uint32_t pc, w0, n; } t_neg[64];
-    typeof(&t_neg[0]) ng = &t_neg[(pc >> 2) & 63u];
-    if (ng->pc == pc && ng->w0 == w0 && (++ng->n & 255u)) return NULL;
-    const int nsrc = s_ovl_src_count;   /* _Atomic: a sequentially consistent load */
-    for (int i = 0; i < nsrc; i++) {
-        const spu_ovl_src* o = &s_ovl_src[i];
-        if (!o->small_sig || !o->reloc || !o->span || !o->src_ea || o->span <= 0x30u + 64u) continue;
-        const uint8_t* src = vm_base + o->src_ea;
-        for (uint32_t off = pc & 15u; off < o->span && off <= pc; off += 16) {
-            const uint32_t b = pc - off;
-            if (off < 0x30u || b + 0x30u + 64u > SPU_LS_SIZE || pc + 32u > SPU_LS_SIZE) continue;
-            if (memcmp(src + off, ls + pc, 4) || memcmp(src + off, ls + pc, 32)) continue;
-            /* the blob's three entries (header +0x10 / +0x20 / +0x24, read from the EBOOT copy) must hold its bytes
-             * too: that pins b down even where the code at pc is a common prologue */
-            int ok = 1;
-            for (int k = 0; k < 3 && ok; k++) {
-                const uint32_t hoff = k == 0 ? 0x10u : k == 1 ? 0x20u : 0x24u;
-                const uint32_t e = ((uint32_t)src[hoff] << 24) | ((uint32_t)src[hoff + 1] << 16) |
-                                   ((uint32_t)src[hoff + 2] << 8) | src[hoff + 3];
-                if (e < 0x30u || e + 16u > o->span || b + e + 16u > SPU_LS_SIZE) { ok = 0; break; }
-                ok = !memcmp(src + e, ls + b + e, 16);
-            }
-            if (!ok) continue;
-            int use = -1;
-            for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS; ++s) {
-                if (ctx->resident_code[s].image_id == o->image_id && ctx->resident_code[s].lsa == b) { use = (int)s; break; }
-                if (use < 0 && !ctx->resident_code[s].image_id) use = (int)s;
-            }
-            if (use < 0) {
-                static int _f; if (PS3_LOG_FIRST(_f, 4))
-                    fprintf(stderr, "[spu-ovl] late attach: no free code slot for image %d at LS 0x%05X\n", o->image_id, b);
-                return NULL;
-            }
-            ctx->resident_code[use].lsa = b;
-            ctx->resident_code[use].size = o->span;
-            ctx->resident_code[use].source_ea = o->src_ea;
-            ctx->resident_code[use].image_id = o->image_id;
-            ctx->resident_code[use].reloc = 1;
-            ctx->ib_gen++;
-            spu_fn fn = spu_lookup(off, o->image_id);
-            { static int _n; if (PS3_LOG_FIRST(_n, 16))
-                fprintf(stderr, "[spu-ovl] late attach: image %d copy at LS 0x%05X (branch to 0x%05X = +0x%X, lr 0x%05X)%s\n",
-                        o->image_id, b, pc, off, ctx->gpr[0]._u32[0] & SPU_LS_MASK, fn ? "" : " -- no lifted function there"); }
-            if (fn) ctx->code_base = b;
-            return fn;
-        }
-    }
-    ng->pc = pc; ng->w0 = w0; ng->n = 0;
-    return NULL;
-}
-
 static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
 {
     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
@@ -4420,24 +5453,6 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
     for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS && !fn && code_owner >= 0; ++slot)
         if (ctx->resident_code[slot].image_id && !ctx->resident_code[slot].reloc)
             fn = spu_lookup(ctx->pc, ctx->resident_code[slot].image_id);
-    /* (inF1 port) a plugin copy no GET recognised. A relocatable slot that covers pc but holds other bytes there
-     * is a copy since overwritten the same unseen way (blob 1 at 0x32C50 over blob 6's 0x34670): it is evicted
-     * first, so it neither answers for pc nor hides the new copy. */
-    if (!fn && code_owner != 0 && s_reloc_late) {   /* > 0: a live slot without a function there; < 0: only stale slots */
-        const uint32_t pc = ctx->pc & SPU_LS_MASK;
-        for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS; ++s) {
-            typeof(&ctx->resident_code[0]) rc = &ctx->resident_code[s];
-            if (!rc->image_id || !rc->reloc || !rc->source_ea || pc - rc->lsa >= rc->size || pc + 32u > SPU_LS_SIZE) continue;
-            if (!memcmp(vm_base + rc->source_ea + (pc - rc->lsa), ctx->ls + pc, 32)) continue;
-            { static int _n; if (PS3_LOG_FIRST(_n, 8))
-                fprintf(stderr, "[spu-ovl] stale plugin slot: image %d at LS 0x%05X no longer holds its code at 0x%05X -- evicted\n",
-                        rc->image_id, rc->lsa, pc); }
-            rc->image_id = 0;
-            ctx->ib_gen++;
-            code_owner = 0;
-        }
-    }
-    if (!fn && code_owner <= 0) fn = spu_reloc_late_attach(ctx);
     /* The job returned through the link register we planted: it is finished.
      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
      * return landed on LS 0, which is the job's OWN entry, and it ran a second
@@ -4494,6 +5509,9 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
         }
     }
 
+    if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE)
+        fn = (spu_fn)spu_adopt_moved(ctx, ctx->pc & SPU_LS_MASK & ~3u);
+
     if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {
         /* First sighting of each target (up to 64), reported in one write so
          * several SPU threads hitting it at once cannot interleave lines. 64,
@@ -4527,16 +5545,6 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                     bp += snprintf(buf + bp, sizeof buf - bp, " 0x%05X", ctx->pch[idx]);
             }
             bp += snprintf(buf + bp, sizeof buf - bp, "\n");
-            /* (inF1 port) which code is resident when a branch finds no lift: the streamed overlay and every
-             * occupied fixed/relocatable code slot -- an unlifted branch into bytes a lift does cover means
-             * the lift was not made resident, not that it is missing an entry. */
-            bp += snprintf(buf + bp, sizeof buf - bp, "      resident: ovl=%d slots:", ctx->resident_ovl);
-            for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS && bp < (int)sizeof buf - 64; s++)
-                if (ctx->resident_code[s].image_id)
-                    bp += snprintf(buf + bp, sizeof buf - bp, " [%u] img %d LS 0x%05X+0x%X%s", s,
-                                   ctx->resident_code[s].image_id, ctx->resident_code[s].lsa,
-                                   ctx->resident_code[s].size, ctx->resident_code[s].reloc ? " reloc" : "");
-            bp += snprintf(buf + bp, sizeof buf - bp, "\n");
             /* Eight words at the target and at the return address separate "the
              * lift missed a function" from "this branch should never happen". */
             uint32_t a[2] = { p0, ctx->gpr[0]._u32[0] & SPU_LS_MASK };
@@ -4548,6 +5556,14 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                                    ctx->ls[a[k]+o+2], ctx->ls[a[k]+o+3]);
                 bp += snprintf(buf + bp, sizeof buf - bp, "\n");
             }
+            /* which code spans the dispatcher knew at or just around the target: tells "not recognised" from "no such
+             * entry in the lift" */
+            for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS && bp + 80 < (int)sizeof buf; ++k)
+                if (ctx->resident_code[k].image_id && p0 + 0x100 > ctx->resident_code[k].lsa &&
+                    p0 < ctx->resident_code[k].lsa + ctx->resident_code[k].size + 0x100)
+                    bp += snprintf(buf + bp, sizeof buf - bp, "      slot %u: image %d LS 0x%05X+0x%X src 0x%08X\n", k,
+                                   ctx->resident_code[k].image_id, ctx->resident_code[k].lsa, ctx->resident_code[k].size,
+                                   ctx->resident_code[k].source_ea);
             fputs(buf, stderr);
             fflush(stderr);
         }
@@ -4594,8 +5610,24 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                   return;
 #endif
               }
-              spu_interp_run(ctx, p);
-              return;
+              /* As in the two other interpreter paths (spu_smc_microstep and its caller): stop at the waiting drain's
+               * return point, and when the run ends at a lifted entry, dispatch it. Returning is only right while a
+               * drain waits: after an interrupt unwound the host frames nobody does, and the thread ended here with its
+               * status still RUNNING (a mid-function return address reached at depth 0). */
+              { const uint32_t return_pc = ctx->drain_ret_pc;
+                extern uint32_t spu_interp_run_until(spu_context*, uint32_t, uint32_t);
+                const uint32_t next = spu_interp_run_until(ctx, p, return_pc) & SPU_LS_MASK;
+                spu_stop_exit_check(ctx);   /* a stop in there ends the thread as a translated one would */
+                if (ctx->image_id < 0 || !(ctx->status & SPU_STATUS_RUNNING) || g_spu_trampoline_fn ||
+                    (return_pc && next == return_pc) || next == p || next != (ctx->pc & SPU_LS_MASK))
+                    return;
+#if defined(__clang__)
+                __attribute__((musttail)) return spu_indirect_branch(ctx);
+#else
+                spu_indirect_branch(ctx);
+                return;
+#endif
+              }
           } }
         spu_halt(ctx);
         return;
@@ -4773,7 +5805,7 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                   s_dumped = 1; } } }
     }
     if (fn) {
-        if (g_spu_stack_reset_hint[(ctx->pc >> 2) & 1023u]) spu_check_stack_reset(ctx, fn);
+        if (g_spu_stack_reset_hint[SPU_HINT_IDX(ctx->pc)]) spu_check_stack_reset(ctx, fn);
         /* MUSTTAIL: a guest loop that iterates through an indirect branch (the
          * Bink decoder's per-command dispatch does) must not grow the host
          * stack -- a plain call here leaked a resolver+callee frame per
@@ -5039,12 +6071,15 @@ static inline int spu_ib_diag_enabled(void)
  * or on a lookup miss, which still goes slow). PS3_SPU_FASTJOB=0 restores the
  * old routing. */
 static int s_job_slow = -1;
+static int s_api_on = -1;                 /* (jw3) PS3_SPU_API_DIRECT: -1 = not read yet */
+static void spu_api_epoch_set(void);
 static void spu_fastjob_set(int id, int fast)   /* PS3_TOGGLE_FILE can switch it live */
 {
     (void)id;
     static int diag = -1;
     if (diag < 0) diag = getenv("SPU_JOBTRACE") || getenv("SPU_JOBEXEC") || getenv("LBP_HLE_JOBDONE");
     __atomic_store_n(&s_job_slow, !fast || diag, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s_api_on, __ATOMIC_RELAXED) >= 0) spu_api_epoch_set();   /* (jw3) the memo follows the routing */
 }
 static int spu_job_slow_routing(void)
 {
@@ -5101,57 +6136,126 @@ static inline int spu_ibcache_slot_on(void)
     return __builtin_expect(v >= 0, 1) ? v : spu_ibcache_slot_init();
 }
 
-/* PS3_IBSTAT=1 (diagnostic, inF1 port): per thread, every 2^23 indirect branches -- how they resolved */
-static int s_ibstat = -1;
-static __thread uint64_t t_ib[8];   /* calls, slowgoto, hit, ce_pc_match_gen_miss, ce_pc_miss, stale_seen, cached, gen_now */
-static __thread uint32_t t_ibk[4096]; static __thread uint32_t t_ibn[4096];
-static __thread uint64_t t_ibr[5];   /* why SPU_CONST_BI_OK would fail: irq_saved, stack hint, int pending, stop, int_enable */   /* (ovl<<18 | from-lr-region? | pc) */
-static __attribute__((noinline, cold)) void ibstat_report(spu_context* ctx)
+/* PS3_SPU_IBCACHE_OVL (default 1; 0 = one place per address, as before): an address no code slot owns resolves by the
+ * resident overlay first, so its entry is only good for that overlay -- and every job of another module replaced the
+ * entries of the job's own functions and of the firmware's services (0x290 and the like), which then walked the slots
+ * and the registry again at the job's first use. Such an entry has a second place, by address and overlay: a worker
+ * going round between the same few modules finds it again. Where an entry sits says nothing about its validity: every
+ * hit tests the same keys as in the first place. */
+static int s_ibcache_ovl = 1;
+__attribute__((constructor)) static void spu_ibcache_ovl_init(void)
 {
-    for (int r = 0; r < 12; r++) {   /* the 12 commonest targets of this period */
-        int best = -1; uint32_t bn = 0;
-        for (int i = 0; i < 4096; i++) if (t_ibn[i] > bn) { bn = t_ibn[i]; best = i; }
-        if (best < 0) break;
-        fprintf(stderr, "[ibstat]   %5.2f%% img/ovl %u pc 0x%05X lr 0x%05X\n", 100.0 * bn / (double)t_ib[0],
-                t_ibk[best] >> 18, t_ibk[best] & 0x3FFFF, 0u);
-        t_ibn[best] = 0;
-    }
-    memset(t_ibn, 0, sizeof t_ibn);
-    fprintf(stderr, "[ibstat]   reasons: irq_saved %.1f%% hint %.1f%% intpend %.1f%% stop %.1f%% int_enable %.1f%%\n",
-            100.0 * t_ibr[0] / t_ib[0], 100.0 * t_ibr[1] / t_ib[0], 100.0 * t_ibr[2] / t_ib[0],
-            100.0 * t_ibr[3] / t_ib[0], 100.0 * t_ibr[4] / t_ib[0]);
-    memset(t_ibr, 0, sizeof t_ibr);
-    fprintf(stderr, "[ibstat] img=%d ovl=%d calls=%llu slow=%.1f%% hit=%.1f%% genmiss=%.1f%% pcmiss=%.1f%% stale=%.1f%% stored=%.1f%% gen+%llu\n",
-            ctx->image_id, ctx->resident_ovl, (unsigned long long)t_ib[0],
-            100.0 * t_ib[1] / t_ib[0], 100.0 * t_ib[2] / t_ib[0], 100.0 * t_ib[3] / t_ib[0], 100.0 * t_ib[4] / t_ib[0],
-            100.0 * t_ib[5] / t_ib[0], 100.0 * t_ib[6] / t_ib[0], (unsigned long long)((uint64_t)ctx->ib_gen - t_ib[7]));
-    t_ib[7] = (uint64_t)ctx->ib_gen;
-    for (int k = 0; k < 7; k++) t_ib[k] = 0;
+    const char* e = getenv("PS3_SPU_IBCACHE_OVL");
+    s_ibcache_ovl = !(e && e[0] == '0');
 }
-#define IBST(k) do { if (__builtin_expect(s_ibstat > 0, 0)) t_ib[k]++; } while (0)
+static inline unsigned spu_ib_place2(const spu_context* ctx, uint32_t pc)
+{
+    return ((pc >> 2) ^ ((uint32_t)ctx->resident_ovl * 0x35u)) & (SPU_IB_CACHE_SIZE - 1);
+}
+
+/* PS3_SPU_IRQ_STUB (default 1; 0 = resolved and interpreted like any code without a lift): the register save of the WWS job
+ * manager's interrupt handler. The handler (LS 0xA2C) writes 77 instructions to the top of local store and calls them,
+ * twice per interrupt: `stqa $n, 0x3F9C0 + 16 n` for n = 0..75 and `bi $79` before its work, the same with `lqa` after it.
+ * About one interrupt a job, and each call went through every way to find a lifted function (32 slots, 33 registry
+ * probes, the moved modules) before the interpreter ran the 77 words. Here the words in local store are compared with
+ * those two forms, all 308 bytes on every call, and the 76 registers are stored or loaded at once: the same bytes
+ * change, the same register names the next address.
+ * Left to the old way (0 = nothing done): any other word there, a function registered for the address, a code slot
+ * over it, tasks with their own images, a local-store watch. */
+#define SPU_IRQ_STUB_LS   0x3FEC0u
+#define SPU_IRQ_STUB_AREA 0x3F9C0u
+#define SPU_IRQ_STUB_N    76u
+static uint8_t s_irq_stub_code[2][SPU_IRQ_STUB_N * 4u + 4u];   /* as in local store: [0] the save, [1] the restore */
+static int s_irq_stub_on;
+static volatile uint32_t s_irq_stub_gen;                        /* the registry generation without a function there */
+__attribute__((constructor)) static void spu_irq_stub_init(void)
+{
+    const char* e = getenv("PS3_SPU_IRQ_STUB");
+    const char* u = getenv("SPU_INTERP_UNLIFTED");               /* 0 = code without a lift ends the job */
+    for (unsigned k = 0; k < 2; k++)
+        for (unsigned i = 0; i <= SPU_IRQ_STUB_N; i++) {
+            const uint32_t w = i == SPU_IRQ_STUB_N ? 0x35002780u     /* bi $79 */
+                             : ((k ? 0x061u : 0x041u) << 23) | (((SPU_IRQ_STUB_AREA + 16u * i) >> 2) << 7) | i;
+            uint8_t* q = &s_irq_stub_code[k][i * 4u];
+            q[0] = (uint8_t)(w >> 24); q[1] = (uint8_t)(w >> 16); q[2] = (uint8_t)(w >> 8); q[3] = (uint8_t)w;
+        }
+    s_irq_stub_on = !(e && e[0] == '0') && !(u && u[0] == '0');
+}
+static __attribute__((noinline)) int spu_irq_stub_run(spu_context* ctx)
+{
+    extern void spu_irq_ring_note(spu_context*, char, uint32_t, uint32_t);
+    const uint32_t reg_gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
+    if (!s_irq_stub_on || ctx->policy_mode || s_task_elf_count || s_task_entry_count || SPU_LS_DBG_ON) return 0;
+    const uint8_t* code = ctx->ls + SPU_IRQ_STUB_LS;
+    const unsigned load = code[0] == 0x30;
+    if (memcmp(code, s_irq_stub_code[load], sizeof s_irq_stub_code[0])) return 0;
+    if (s_irq_stub_gen != reg_gen) {
+        if (spu_image_of_function(SPU_IRQ_STUB_LS) >= 0) return 0;
+        s_irq_stub_gen = reg_gen;
+    }
+    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+        if (ctx->resident_code[slot].image_id &&
+            SPU_IRQ_STUB_LS - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) return 0;
+    spu_irq_ring_note(ctx, 'U', SPU_IRQ_STUB_LS, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    if (load) for (unsigned i = 0; i < SPU_IRQ_STUB_N; i++) ctx->gpr[i] = spu_ls_read128(ctx, SPU_IRQ_STUB_AREA + 16u * i);
+    else      for (unsigned i = 0; i < SPU_IRQ_STUB_N; i++) spu_ls_write128(ctx, SPU_IRQ_STUB_AREA + 16u * i, ctx->gpr[i]);
+    ctx->pc = ctx->gpr[79]._u32[0] & SPU_LS_MASK & ~3u;           /* bi $79, as spu_smc_microstep leaves it */
+    g_spu_trampoline_fn = spu_indirect_branch;
+    return 1;
+}
+
+/* Is `pc` a lifted entry this context's inline cache already resolved, by the same keys and the same word check as the
+ * hit in spu_indirect_branch? For the call drain (spu_drain.c, PS3_SPU_DRAIN_RESUME): a callee that came back to an
+ * address other than its return address goes on there if a lifted function starts there, and the walk that finds out
+ * (32 slots, then up to 34 registry probes) is the walk that filled the entry. An entry a task image answered is left
+ * to the walk, which does not know tasks. 0 = not known here, never "there is none". */
+int spu_ib_known(spu_context* ctx, uint32_t pc)
+{
+    if (__atomic_load_n(&s_ib_cache, __ATOMIC_RELAXED) <= 0) return 0;
+    const uint32_t reg_gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
+    if (s_ibcache_ovl && ctx->resident_ovl && !ctx->resident_task) {
+        const typeof(&ctx->ib_cache[0]) c2 = &ctx->ib_cache[spu_ib_place2(ctx, pc)];
+        if (c2->fn && c2->pc == pc && c2->gen == ctx->ib_gen && c2->reg_gen == reg_gen && c2->slot < 0 &&
+            c2->img == ctx->image_id && c2->ovl == ctx->resident_ovl && !c2->task) return 1;
+    }
+    const typeof(&ctx->ib_cache[0]) ce = &ctx->ib_cache[(pc >> 2) & (SPU_IB_CACHE_SIZE - 1)];
+    if (!ce->fn || ce->pc != pc || ce->gen != ctx->ib_gen || ce->reg_gen != reg_gen)
+        return 0;
+    if (ce->slot < 0) return ce->img == ctx->image_id && ce->ovl == ctx->resident_ovl && !ce->task && !ctx->resident_task;
+    if (!spu_ibcache_slot_on() && (ce->img != ctx->image_id || ce->ovl != ctx->resident_ovl || ce->task != ctx->resident_task))
+        return 0;
+    return !ctx->resident_code[ce->slot].reloc && !spu_slot_word_stale(ctx, (unsigned)ce->slot, pc) && ce->gen == ctx->ib_gen;
+}
 
 void spu_indirect_branch(spu_context* ctx)
 {
-    if (__builtin_expect(s_ibstat != 0, 0)) {
-        if (s_ibstat < 0) { const char* e = getenv("PS3_IBSTAT"); s_ibstat = e && e[0] == '1'; }
-        if (s_ibstat) {
-            const uint32_t pc0 = ctx->pc & SPU_LS_MASK;
-            const uint32_t key = ((uint32_t)(ctx->resident_ovl ? ctx->resident_ovl : ctx->image_id) << 18) | pc0;
-            const uint32_t h = (key * 2654435761u) >> 20;
-            if (t_ibk[h] == key || !t_ibn[h]) { t_ibk[h] = key; t_ibn[h]++; }
-            if (ctx->irq_saved) t_ibr[0]++;
-            if (g_spu_stack_reset_hint[(pc0 >> 2) & 1023u]) t_ibr[1]++;
-            if (ctx->int_enable && (spu_ev_get(ctx) & ctx->event_mask)) t_ibr[2]++;
-            if (__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED)) t_ibr[3]++;
-            if (ctx->int_enable) t_ibr[4]++;
-            if (++t_ib[0] >= (1u << 23)) ibstat_report(ctx);
+#ifdef DM1_DIAG
+    if (__builtin_expect(g_dm1_on > 0, 0)) {
+        const uint32_t p = ctx->pc & SPU_LS_MASK;
+        DM1_COUNT(DK_IB, 1);
+        dm1_ra_slow(DMF_IB, (void*)(uintptr_t)(((uint32_t)(t_dm1_mod & 255) << 20) | p));
+        if (p >= 12) {
+            const uint8_t* q = ctx->ls + p - 12;
+            const uint32_t w0 = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+            const uint32_t w1 = ((uint32_t)q[4] << 24) | ((uint32_t)q[5] << 16) | ((uint32_t)q[6] << 8) | q[7];
+            const uint32_t w2 = ((uint32_t)q[8] << 24) | ((uint32_t)q[9] << 16) | ((uint32_t)q[10] << 8) | q[11];
+            const uint32_t b = w2 >> 21;
+            if ((w0 >> 23) == 0x066u && ((w0 >> 7) & 0xFFFFu) == 1u && (w1 >> 24) == 0x1Cu &&
+                (w1 & 0x7F) == (w0 & 0x7F) && ((w1 >> 7) & 0x7F) == (w0 & 0x7F) &&
+                (b == 0x1A8u || (b >= 0x128u && b <= 0x12Bu)))
+                DM1_COUNT(DK_IB_GETPC, 1);
         }
     }
+#endif
     /* PS3_JOBREC / PS3_JOBSTAT: the job manager calling a job module is run
      * inside the recorder's wrapper (spu_jobrec.c), which comes back here for
      * the job's entry. */
     if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_job_call(ctx)) return;
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
+#ifdef CP1_DIAG   /* (cp1) PS3_CP1_IBSTAT=1: runtime/diag/cp1_census.c */
+    { extern volatile int g_cp1_ib; extern void cp1_ib_note(uint32_t);
+      if (__builtin_expect(g_cp1_ib > 0, 0)) cp1_ib_note(pc); }
+#endif
     /* PS3_SPU_IRQ_FASTIB (default 1): while an interrupt's register save is
      * armed, every branch went to the slow resolver for the one thing it does
      * differently -- spu_irq_regs_maybe_restore, which acts only on an
@@ -5166,7 +6270,8 @@ void spu_indirect_branch(spu_context* ctx)
         (ctx->resident_ovl >= 200 && spu_job_slow_routing()) ||
         (ctx->policy_mode && (pc == SPURS_PM_EXIT_TO_KERNEL_LS || pc == SPURS_PM_SELECT_WORKLOAD_LS)) ||
         (!ctx->policy_mode && pc == SPU_JOB_RETURN_LS) || spu_ib_diag_enabled())
-    { IBST(1); goto slow; }
+        goto slow;
+    if (pc == SPU_IRQ_STUB_LS && spu_irq_stub_run(ctx)) return;
     {
         int rt = 0;                                   /* the resolver's resident_task update */
         if (pc >= SPU_TASKSET_TASK_LO) {
@@ -5184,7 +6289,7 @@ void spu_indirect_branch(spu_context* ctx)
          * changed (the task lookups are left out: they read tables, not ctx). */
         int ib_on = __atomic_load_n(&s_ib_cache, __ATOMIC_RELAXED);
         if (__builtin_expect(ib_on < 0, 0)) ib_on = spu_ibcache_init();
-        typeof(&ctx->ib_cache[0]) ce = NULL;
+        typeof(&ctx->ib_cache[0]) ce = NULL, ce2 = NULL;
         const uint32_t reg_gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
         if (ib_on && !(pc >= SPU_TASKSET_TASK_LO && (s_task_elf_count || s_task_entry_count))) {
             ce = &ctx->ib_cache[(pc >> 2) & (SPU_IB_CACHE_SIZE - 1)];
@@ -5195,8 +6300,6 @@ void spu_indirect_branch(spu_context* ctx)
              * overlay switches (every WWS job changes resident_ovl, and the
              * job manager's own branches missed after each one). Slot changes
              * still bump ib_gen; the slot's word is re-checked as before. */
-            if (ce->pc == pc && ce->gen != ctx->ib_gen) IBST(3);
-            else if (ce->pc != pc) IBST(4);
             if (ce->fn && ce->pc == pc && ce->gen == ctx->ib_gen && ce->reg_gen == reg_gen &&
                 ((ce->slot >= 0 && spu_ibcache_slot_on()) ||
                  (ce->img == ctx->image_id && ce->ovl == ctx->resident_ovl && ce->task == ctx->resident_task))) {
@@ -5206,7 +6309,14 @@ void spu_indirect_branch(spu_context* ctx)
                 if (cs < 0 || (!spu_slot_word_stale(ctx, (unsigned)cs, pc) && ce->gen == ctx->ib_gen)) {
                     if (cs >= 0 && ctx->resident_code[cs].reloc) ctx->code_base = ctx->resident_code[cs].lsa;
                     fn = ce->fn;
-                    IBST(2);
+                    goto have_fn;
+                }
+            }
+            if (s_ibcache_ovl && ctx->resident_ovl) {   /* the second place: no slot owned the address */
+                ce2 = &ctx->ib_cache[spu_ib_place2(ctx, pc)];
+                if (ce2->fn && ce2->pc == pc && ce2->gen == ctx->ib_gen && ce2->reg_gen == reg_gen && ce2->slot < 0 &&
+                    ce2->img == ctx->image_id && ce2->ovl == ctx->resident_ovl && ce2->task == ctx->resident_task) {
+                    fn = ce2->fn;
                     goto have_fn;
                 }
             }
@@ -5233,16 +6343,9 @@ void spu_indirect_branch(spu_context* ctx)
                 fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
         if (!fn) goto slow;
         /* A stale slot that covered pc makes the answer depend on LS words
-         * this entry would not re-check: not cached.
-         * (inF1 port, 2026-12-05) PS3_SPU_IBCACHE_STALE (default 1): unless a live slot answered -- a hit
-         * re-checks that slot's word at pc, and the stale slot ahead of it can only take pc back through a GET,
-         * which bumps ib_gen. inFamous 1's second SPURS instance swaps 6 task images at LS 0x4000 and every
-         * branch there walked the stale slots out of line, uncached (~12% of that saturated SPU). */
-        static int s_ib_stale = -1;
-        if (__builtin_expect(s_ib_stale < 0, 0)) { const char* e = getenv("PS3_SPU_IBCACHE_STALE"); s_ib_stale = !(e && e[0] == '0'); }
-        if (stale_seen) IBST(5);
-        if (ce && (!stale_seen || (owner_slot >= 0 && s_ib_stale))) {
-            IBST(6);
+         * this entry would not re-check: not cached. */
+        if (ce && !stale_seen) {
+            if (owner_slot < 0 && ce2) ce = ce2;
             ce->pc = pc; ce->gen = ctx->ib_gen; ce->reg_gen = reg_gen;
             ce->img = ctx->image_id; ce->ovl = ctx->resident_ovl; ce->task = ctx->resident_task;
             ce->slot = owner_slot; ce->fn = fn;
@@ -5250,7 +6353,7 @@ void spu_indirect_branch(spu_context* ctx)
     have_fn:
         ctx->pc = pc;
         ctx->resident_task = rt;
-        if (g_spu_stack_reset_hint[(ctx->pc >> 2) & 1023u]) spu_check_stack_reset(ctx, fn);
+        if (g_spu_stack_reset_hint[SPU_HINT_IDX(ctx->pc)]) spu_check_stack_reset(ctx, fn);
 #if defined(__clang__)
         __attribute__((musttail)) return fn(ctx);
 #else
@@ -5263,6 +6366,166 @@ slow:;
     __attribute__((musttail)) return spu_indirect_branch_slow(ctx);
 #else
     spu_indirect_branch_slow(ctx);
+#endif
+}
+
+/* (jw3, 2026-12-01) PS3_SPU_API_DIRECT (default 1; 0 = every job module `bisl` takes spu_indirect_branch as before;
+ * 2 = a diagnostic: every call still takes spu_indirect_branch, and the memo's answer is compared with the function the
+ * resolver ran, read back from its inline cache; [api-direct] lines on stderr).
+ * A job calls the job-manager API (libs/spurs/wws_native.c in the native runner's contexts, image 199; the lifted policy
+ * module elsewhere) through the table at its context + 0x30..: a `bisl` every time, 9 a job 204, 14 a job 213. Each went
+ * through the resolver above, whose inline cache is keyed by resident_ovl (every job of another module misses it, then
+ * walks the registry: perf put ~15 % of the resolver's pool samples in that walk and 20 % on the cold cache line). A lifted
+ * job module's `bisl` (spu_lifter.py SPU_LIFT_API_DIRECT) calls spu_bisl_ib (below) instead, which asks the per-context
+ * API memo (spu_api_memo_fn) and jumps to the function directly when it answers. (A first version made the check inline at
+ * the lifted call site: every lifted function holding a `bisl` -- job 213's hottest, 0x103B8, among them -- then lost its
+ * PGO profile; through an engine function the lifted code's control flow is the old lift's and keeps its profile.)
+ * Each of the 5 used API addresses has its own memo slot ((pc >> 4) & 15 differs).
+ * Why the answer is the resolver's, for an API address pc (all below SPU_TASKSET_TASK_LO and 0x4000):
+ *  - its early exits to the slow path: the job recorder's hook (spu_jobrec_job_call acts only on pc >= 0x4000), a stop
+ *    request and an armed interrupt save (re-checked on every call, the save as "slow" whenever armed), pc 0xA70 / 0xA00 /
+ *    0x808 / 0x290 / 0x3FF00 (none is an API address), image 23 (never filled), PS3_SPU_FASTJOB=0 / the job trace
+ *    diagnostics / the resolver's diagnostics (the epoch is 0 while any is on: spu_api_epoch_set);
+ *  - no task image (pc < SPU_TASKSET_TASK_LO: rt = 0, and resident_task becomes 0 as the resolver sets it);
+ *  - the resolution itself: no resident code slot covers pc (else no memo), so it is lookup(pc, resident_ovl) (if the
+ *    overlay is nonzero), then lookup(pc, image_id), then the non-relocatable slots' images in order; the memo holds the
+ *    last two (keys: epoch = the registry, slot_gen = the slots, image_id) and accepts an overlay only when lookup(pc,
+ *    ovl) is NULL for every API address (api_ovl; s_api_ovl_* caches that per overlay and epoch);
+ *  - the stack-reset hint byte (re-checked on every call; set = ask the resolver, which then checks the reset).
+ * The inline cache is left as it is: it never changes which function runs. */
+static const uint32_t s_api_pcs[5] = { 0x2EB0u, 0x16E0u, 0x1738u, 0x1740u, 0x1760u };   /* wws_native.c's used API */
+static uint32_t s_api_ep2;                   /* =2: the private epoch (g_spu_api_epoch stays 0: spu_bisl_ib never answers) */
+#define SPU_API_OVL_MAX 1024
+static uint8_t  s_api_ovl_clear[SPU_API_OVL_MAX];
+static uint32_t s_api_ovl_ep[SPU_API_OVL_MAX];
+static volatile long long s_api2_cmp, s_api2_diff, s_api2_unc;
+__attribute__((destructor)) static void spu_api2_summary(void)   /* =2: the totals at exit */
+{
+    if (s_api2_cmp || s_api2_unc)
+        fprintf(stderr, "[api-direct] check total: %lld calls compared, %lld differ, %lld not in the resolver's cache\n",
+                (long long)s_api2_cmp, (long long)s_api2_diff, (long long)s_api2_unc);
+}
+
+static __attribute__((noinline, cold)) void spu_api_epoch_set(void)
+{
+    if (__atomic_load_n(&s_api_on, __ATOMIC_RELAXED) < 0) {
+        const char* e = getenv("PS3_SPU_API_DIRECT");
+        const int v = !e || e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1; /* native/all 2026-12-12: default off (PR #188 job path; the open route stuck in a cutscene with it on) */
+        __atomic_store_n(&s_api_on, v, __ATOMIC_RELAXED);
+        fprintf(stderr, "[api-direct] PS3_SPU_API_DIRECT=%d%s\n", v, v == 2 ? " (check: the resolver runs every call)" : "");
+    }
+    const int on = __atomic_load_n(&s_api_on, __ATOMIC_RELAXED);
+    const int ok = on && !spu_ib_diag_enabled() && !spu_job_slow_routing();
+    const uint32_t e = ok ? spu_api_epoch_next() : 0;
+    if (on == 2) { __atomic_store_n(&s_api_ep2, e, __ATOMIC_RELEASE); __atomic_store_n(&g_spu_api_epoch, 0, __ATOMIC_RELEASE); }
+    else __atomic_store_n(&g_spu_api_epoch, e, __ATOMIC_RELEASE);
+}
+static inline uint32_t spu_api_epoch_now(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_api_on, __ATOMIC_RELAXED) < 0, 0)) spu_api_epoch_set();
+    return __atomic_load_n(&s_api_on, __ATOMIC_RELAXED) == 2 ? __atomic_load_n(&s_api_ep2, __ATOMIC_ACQUIRE)
+                                                             : __atomic_load_n(&g_spu_api_epoch, __ATOMIC_ACQUIRE);
+}
+/* lookup(pc, ovl) is NULL for every API address: the resolution of each is then the memo's */
+static int spu_api_ovl_clear(int ovl, uint32_t ep)
+{
+    if (!ovl) return 1;                                  /* the resolver looks the overlay up only when nonzero */
+    if (ovl > 0 && ovl < SPU_API_OVL_MAX && __atomic_load_n(&s_api_ovl_ep[ovl], __ATOMIC_ACQUIRE) == ep)
+        return s_api_ovl_clear[ovl];
+    int clear = 1;
+    for (unsigned k = 0; k < 5; k++) if (spu_lookup(s_api_pcs[k], ovl)) clear = 0;
+    if (ovl > 0 && ovl < SPU_API_OVL_MAX) {
+        s_api_ovl_clear[ovl] = (uint8_t)clear;
+        __atomic_store_n(&s_api_ovl_ep[ovl], ep, __ATOMIC_RELEASE);
+    }
+    return clear;
+}
+/* the memo's functions under (ep, slot_gen, image_id): the resolver's resolution with no overlay function */
+static __attribute__((noinline)) void spu_api_memo_fill(spu_context* ctx, uint32_t ep)
+{
+    for (unsigned i = 0; i < 16; i++) { ctx->api_fn[i] = 0; ctx->api_pc[i] = 0; }
+    ctx->api_epoch = ep; ctx->api_slot = ctx->slot_gen; ctx->api_img = ctx->image_id; ctx->api_ovl = -1;
+    if (ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID) return;
+    for (unsigned k = 0; k < 5; k++) {
+        const uint32_t pc = s_api_pcs[k];
+        int covered = 0;
+        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+            if (ctx->resident_code[slot].image_id && pc >= ctx->resident_code[slot].lsa &&
+                pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) covered = 1;
+        if (covered) continue;
+        spu_fn fn = spu_lookup(pc, ctx->image_id);
+        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS && !fn; ++slot)
+            if (ctx->resident_code[slot].image_id && !ctx->resident_code[slot].reloc)
+                fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
+        if (fn) { ctx->api_pc[(pc >> 4) & 15u] = pc; ctx->api_fn[(pc >> 4) & 15u] = fn; }
+    }
+}
+
+static __attribute__((noinline)) void spu_bisl_dispatch(spu_context* ctx)
+{
+    const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+    /* the API's addresses only: 0x2EB0 0x16E0 0x1738 0x1740 0x1760 have distinct (pc >> 4) & 15 */
+    if ((pc == 0x2EB0u || pc == 0x16E0u || pc == 0x1738u || pc == 0x1740u || pc == 0x1760u)) {
+        const uint32_t ep = spu_api_epoch_now();
+        if (ep) {
+            if (ctx->api_epoch != ep || ctx->api_slot != ctx->slot_gen || ctx->api_img != ctx->image_id)
+                spu_api_memo_fill(ctx, ep);
+            if (ctx->api_ovl != ctx->resident_ovl && spu_api_ovl_clear(ctx->resident_ovl, ep))
+                ctx->api_ovl = ctx->resident_ovl;
+            const spu_api_fn f = spu_api_memo_fn(ctx, pc, ep);
+            if (f && __atomic_load_n(&s_api_on, __ATOMIC_RELAXED) == 2) {
+                /* the check: the resolver runs the call; then its inline cache entry for pc says what it ran */
+                spu_indirect_branch(ctx);
+                const typeof(&ctx->ib_cache[0]) ce = &ctx->ib_cache[(pc >> 2) & (SPU_IB_CACHE_SIZE - 1)];
+                if (ce->fn && ce->pc == pc && ce->gen == ctx->ib_gen && ce->reg_gen == g_spu_reg_gen) {
+                    const long long n = __atomic_add_fetch(&s_api2_cmp, 1, __ATOMIC_RELAXED);
+                    if (ce->fn != f) {
+                        const long long d = __atomic_add_fetch(&s_api2_diff, 1, __ATOMIC_RELAXED);
+                        if (d <= 8) fprintf(stderr, "[api-direct] DIFF pc 0x%05X img %d ovl %d: memo %p, resolver %p\n",
+                                            pc, ctx->image_id, ctx->resident_ovl, (void*)f, (void*)ce->fn);
+                    }
+                    if ((n & (n - 1)) == 0 || (n & ((1 << 20) - 1)) == 0)
+                        fprintf(stderr, "[api-direct] check: %lld calls compared, %lld differ, %lld not in the resolver's cache\n",
+                                n, (long long)s_api2_diff, (long long)s_api2_unc);
+                } else __atomic_add_fetch(&s_api2_unc, 1, __ATOMIC_RELAXED);
+                return;
+            }
+            if (f) {
+                ctx->pc = pc;
+                ctx->resident_task = 0;
+#if defined(__clang__)
+                __attribute__((musttail)) return f(ctx);
+#else
+                f(ctx); return;
+#endif
+            }
+        }
+    }
+#if defined(__clang__)
+    __attribute__((musttail)) return spu_indirect_branch(ctx);
+#else
+    spu_indirect_branch(ctx);
+#endif
+}
+
+/* the lifted `bisl` of a job module (SPU_LIFT_API_DIRECT): the memo's function when it answers, else the above */
+void spu_bisl_ib(spu_context* ctx)
+{
+    const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+    const spu_api_fn f = spu_api_memo_fn(ctx, pc, __atomic_load_n(&g_spu_api_epoch, __ATOMIC_ACQUIRE));
+    if (__builtin_expect(f != 0, 1)) {
+        ctx->pc = pc;
+        ctx->resident_task = 0;
+#if defined(__clang__)
+        __attribute__((musttail)) return f(ctx);
+#else
+        f(ctx); return;
+#endif
+    }
+#if defined(__clang__)
+    __attribute__((musttail)) return spu_bisl_dispatch(ctx);
+#else
+    spu_bisl_dispatch(ctx);
 #endif
 }
 

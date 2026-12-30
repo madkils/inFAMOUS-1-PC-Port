@@ -1,0 +1,56 @@
+# Eight-digit numbers in natives/main/, port/ and the engine's inf1 files about which the program itself does not say what they are
+# (tools/edition.py --check finds them).
+#   number   it only looks like an address of the game: never changed
+#   address  it is one, though no function, no variable that the program names and no return from a call begins there
+00040000  number   # a flag; in the graphics chip's commands: data in main memory
+00041EF8  number   # a command of the graphics chip
+00080100  number   # the same
+00200A20  number   # the same
+00800000  number   # a size
+0009CA58  address  # loading: the wait inside the loop
+0009D27C  address  # the same
+000A9970  address  # behind a jump that the PC function calls: where the game's code would go on (so all "behind a jump")
+000A9CC4  address  # behind a jump
+000DC138  address  # behind a jump
+000E10AC  address  # behind a jump
+000E2210  address  # behind a jump
+0011424C  address  # the end of a function
+00116ADC  address  # inside a function: the wait for the draw thread
+0016C838  address  # inside a function: a lamp is made
+00189AEC  address  # behind a jump
+001C636C  address  # behind a jump
+00207A3C  address  # behind a jump
+0021965C  address  # behind a jump
+0021A07C  address  # behind a jump
+002223C8  address  # a function that only a table names
+00228070  address  # behind a jump
+0024B918  address  # behind a jump
+0028F218  address  # a function that only a table names
+002926B8  address  # behind a jump
+003F36DC  address  # behind a jump
+003F36F8  address  # behind a jump
+003F6124  address  # behind a jump
+003F637C  address  # behind a jump
+003FAE70  address  # a function that only a table names
+003FB308  address  # behind a jump
+003FD1B0  address  # behind a jump
+00489440  address  # behind a jump
+005767F0  address  # in the middle of a kilobyte of zeros
+0071FF80  address  # between the program's two segments: the port's own
+0071FFE0  address  # the same
+0071FFF0  address  # the same
+0076DBC4  address  # a source file's own table of addresses is reached from its middle (so all "a table's middle")
+00773D24  address  # a table's middle
+00775DE4  address  # a table's middle
+007781C8  address  # a table's middle
+007878E8  address  # the second to fourth of four numbers
+007878EC  address  # the same
+007878F0  address  # the same
+0078AD84  address  # inside a list
+007D5F94  address  # inside a structure
+00914DB4  address  # the same
+00914E04  address  # the same
+00915000  address  # the same
+009151A0  address  # the same
+009D0000  address  # near the program's end
+009EF000  address  # the program's end, up to a whole page

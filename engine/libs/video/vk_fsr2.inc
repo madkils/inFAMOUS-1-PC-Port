@@ -5,7 +5,7 @@
  * reflection made offline by a Windows-only compiler, so this file is a small
  * dispatcher of its own that follows ffx_fsr2.cpp: the same internal resources and
  * formats (fsr2Create's table), the same per-frame constants (fsr2Dispatch), the
- * same pass order and ping-pong, and AMD's GLSL passes unmodified, compiled at run
+ * same pass order and ping-pong, and AMD's GLSL passes unmodified (but for fsr2_formats), compiled at run
  * time with glslang (their #includes resolved from ffx_fsr2_glsl.h). The descriptor
  * layouts come from each compiled pass's SPIR-V (its set 1 bindings), and each
  * binding is filled from the pass's FSR2_BIND_* table below.
@@ -195,6 +195,18 @@ static void fsr2_reflect(int pass, const uint32_t* w, uint32_t n)
     }
 }
 
+/* Two of AMD's storage images are declared with another format than AMD's own table (and fsr2_images) makes them with. Vulkan leaves
+ * what is written then undefined: most drivers go by the image, one that goes by the program writes a garbled picture. */
+static void fsr2_formats(char* text)
+{
+    static const char* const fix[][3] = { { "FSR2_BIND_UAV_DILATED_DEPTH, r16f)", "r16f)", "r32f)" },
+                                          { "FSR2_BIND_UAV_PREPARED_INPUT_COLOR, rgba16) ", "rgba16) ", "rgba16f)" } };
+    for (size_t i = 0; i < sizeof fix / sizeof fix[0]; i++) {
+        char* const at = strstr(text, fix[i][0]);
+        if (at) memcpy(strstr(at, fix[i][1]), fix[i][2], strlen(fix[i][2]));      /* (the same length) */
+    }
+}
+
 static int fsr2_pipeline(int pass)
 {
     fsr2_buf b = { 0 };
@@ -204,6 +216,7 @@ static int fsr2_pipeline(int pass)
     if (top < 0) return -1;
     fsr2_expand(&b, top, done, 1);
     if (b.bad || !b.p) { free(b.p); return -1; }
+    fsr2_formats(b.p);
     { const char* dump = getenv("PS3RECOMP_POSTFX_DUMP");
       if (dump && *dump) { char path[512]; snprintf(path, sizeof path, "%s/%s.comp", dump, kFsr2Pass[pass].file);
                            FILE* f = fopen(path, "wb"); if (f) { fwrite(b.p, 1, b.n, f); fclose(f); } } }
@@ -243,7 +256,7 @@ static int fsr2_pipeline(int pass)
                    .module = m, .pName = "main" }, .layout = F2.pl[pass] };
     const VkResult pr = qvkCreateComputePipelines(P.dev, P.cache, 1, &cci, NULL, &F2.pipe[pass]);
     qvkDestroyShaderModule(P.dev, m, NULL);
-    if (pr != VK_SUCCESS) { PFX_LOG("[up] %s: pipeline failed (%d)\n", kFsr2Pass[pass].what, (int)pr); return -1; }
+    if (pr != VK_SUCCESS) { ps3_problem("pipeline", "%s: refused (VkResult %d)", kFsr2Pass[pass].what, (int)pr); return -1; }
     PFX_LOG("[up] %s: %u bindings, %u words, %.0f ms\n", kFsr2Pass[pass].what, F2.nrefl[pass], n,
             (double)(clock() - t0) * 1000.0 / (double)CLOCKS_PER_SEC);
     return 0;
@@ -306,6 +319,8 @@ static void fsr2_free_images(void)
         memset(im, 0, sizeof *im);
     }
 }
+static uint32_t s_fsr2_max_w, s_fsr2_max_h;   /* [drs] the largest render size that will come (0 = the input's) */
+void vk_postfx_fsr2_set_max(uint32_t w, uint32_t h) { s_fsr2_max_w = w; s_fsr2_max_h = h; }
 static int fsr2_images(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh)
 {
     uint32_t lw = rw / 2u, lh = rh / 2u, lm = 1;
@@ -413,8 +428,9 @@ static void fsr2_clear(VkCommandBuffer cmd, int id, float r, float g)
     qvkCmdClearColorImage(cmd, F2.im[id].img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &sr);
 }
 
-static struct { int tried; unsigned bits; float value, fx; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
-                VkDescriptorPool pool; VkDescriptorSet set, ring[8]; unsigned ri; pfx_image img; unsigned n; VkImageView on; float self_value; } F2R;   /* [up] vk_postfx_reactive */
+static struct { int tried; unsigned bits; float value, value2, fx, add; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
+                VkDescriptorPool pool; VkDescriptorSet set[MV_SETS]; pfx_image img; unsigned n; VkImageView on;
+                pfx_image last; uint32_t lw, lh; float light, top, ramp; struct { VkImage img; VkImageView view, mv; int go_on; } in; } F2R;   /* [up] vk_postfx_reactive */
 /* the image a binding names this frame */
 static VkImageView fsr2_resolve(int what, int odd, VkImageView in_color, VkImageView in_depth, VkImageView in_mv)
 {
@@ -577,15 +593,27 @@ static void fsr2_debug(VkCommandBuffer cmd, int odd, VkImageView in_color)
 }
 
 /* [up] The temporal upscalers' reactive mask (FSR 2's reactive input, DLSS's "bias current colour"
- * mask): where this frame's colour must win over the history because the camera-only vectors are
- * wrong there. The game has no per-object motion (no velocity pass; characters are skinned on the
- * SPU), so everything that moves on its own gets the camera's vector and would trail:
+ * mask): where this frame's colour must win over the history because the vectors are wrong there:
  *   - characters (Cole, people, enemies): stencil bits the G-buffer draws write (bits 5-7 a material
- *     class, write mask 0xE0; bit 7 = characters, checked with PS3RECOMP_UP_FSR2_DEBUG=8);
+ *     class, write mask 0xE0; bit 7 = characters, checked with PS3RECOMP_UP_FSR2_DEBUG=8). A game that has
+ *     no such bits turns this off;
  *   - particles, smoke, fire, Cole's lightning: the 512x288 particle layer the composite blends in
- *     (scene x (1 - a) + particles), its alpha.
- * PS3RECOMP_UP_FSR2_REACT=<bits>,<value> (default 0x80,0.6; 0 = no character mask) and
- * PS3RECOMP_UP_REACT_FX=<scale> (default 1; 0 = no particle mask), clamped at 0.9 as AMD advises.
+ *     (scene x (1 - a) + particles): its alpha, and its colour where that is strong. What only adds light
+ *     (lightning, sparks, glows) has no alpha at all. A weak standing glow, a street lamp's, stays out:
+ *     behind it nothing would be smoothed any more.
+ *   - light that comes and goes, wherever it is drawn (vk_postfx_reactive_light): a pixel brighter than all around its place in the
+ *     last picture, or one whose place there was brighter than all around it now. Lightning lasts a few pictures and then has
+ *     another shape; the upscalers take it for noise and break it into dots, or leave it standing where it was. While a bolt
+ *     stands still it is smoothed as everything else.
+ * PS3RECOMP_UP_FSR2_REACT=<bits>,<value>[,<other bits>,<their value>] (default 0x80,0.6; 0 = no character mask),
+ * PS3RECOMP_UP_REACT_FX=<scale>,<scale of the colour> (default 1,1; 0 = no particle mask; 1,0 = by the alpha alone) and
+ * PS3RECOMP_UP_REACT_LIGHT=<scale> (default 1, 0 = off). Characters and what covers by its alpha stay at 0.9 or less, as AMD
+ * advises. Light has a limit of its own, PS3RECOMP_UP_REACT_MAX=<0 to 1> (default 1): at 0.9 a tenth of the old picture stays, and
+ * where the small picture has no sample near a pixel that is a third of what comes out, so a new bolt was too dark.
+ * Light that comes and goes gets there only where the difference is large: small ones are also made by thin bright things (window
+ * bars, wire) that fall between two samples, and those need their history. PS3RECOMP_UP_REACT_RAMP=<0 to 1> (default 0.5): how the layer's
+ * light rises to that limit, 1 = as its brightness, 0 = at once, so that a bolt's soft edge counts as much as its middle; but
+ * so does a glow that stands still, behind which nothing would be smoothed any more.
  * Read at the composite, before the game clears depth and stencil. */
 static const char kFsr2ReactCS[] =
     "#version 450\n"
@@ -594,49 +622,76 @@ static const char kFsr2ReactCS[] =
     "layout(set = 0, binding = 0) uniform utexture2D st;\n"
     "layout(set = 0, binding = 1, r8) writeonly uniform image2D outm;\n"
     "layout(set = 0, binding = 2) uniform sampler2D fx;\n"
-    "layout(set = 0, binding = 3) uniform sampler2D til;\n"   /* vk_motion.inc's tiles: .z what the measured vector leaves (m.y & 2) */
-    "layout(push_constant) uniform PC { uvec4 m; vec4 k; } pc;\n"
+    "layout(set = 0, binding = 3) uniform texture2D now;\n"
+    "layout(set = 0, binding = 4) uniform texture2D last;\n"
+    "layout(set = 0, binding = 5) uniform texture2D mv;\n"
+    "layout(push_constant) uniform PC { uvec4 m; vec4 k; vec4 top; } pc;\n"
+    "float bright(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "void main() {\n"
     "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
     "    if (p.x >= int(pc.m.z) || p.y >= int(pc.m.w)) return;\n"
     "    uint s = texelFetch(st, p, 0).r;\n"
-    "    if (pc.k.z > 0.5) { imageStore(outm, p, vec4(float(s) / 255.0)); return; }\n"
-    "    float r = 0.0;\n"
-    "    uint self = pc.m.y >> 8;\n"                 /* the player has vectors of its own: less */
-    "    for (int i = 0; i < 5; i++) {\n"            /* and one pixel round it: the edge */
-    "        ivec2 q = clamp(p + ivec2(i == 1 ? 1 : i == 2 ? -1 : 0, i == 3 ? 1 : i == 4 ? -1 : 0), ivec2(0), ivec2(pc.m.zw) - 1);\n"
-    "        uint t = texelFetch(st, q, 0).r;\n"
-    "        if ((t & pc.m.x) != 0u) r = max(r, self != 0u && t == self ? pc.k.w : pc.k.x);\n"
+    "    float r = max((s & pc.m.x & 255u) != 0u ? pc.k.x : 0.0, (s & (pc.m.x >> 8)) != 0u ? pc.top.z : 0.0), light = 0.0;\n"
+    "    if (pc.m.y != 0u) {\n"
+    "        vec4 l = textureLod(fx, (vec2(p) + 0.5) / vec2(pc.m.zw), 0.0);\n"
+    "        float add = max(l.r, max(l.g, l.b));\n"
+    "        r = max(r, l.a * pc.k.y);\n"
+    "        light = pow(max(add, 1e-4), pc.top.y) * smoothstep(0.10, 0.40, add) * pc.k.z;\n"
     "    }\n"
-    "    if (r > 0.0 && (pc.m.y & 2u) != 0u)\n"       /* only where the measured vector failed; elsewhere the history is good */
-    "        r *= mix(0.15, 1.0, smoothstep(0.02, 0.08, textureLod(til, (vec2(p) + 0.5) / vec2(pc.m.zw), 0.0).z));\n"
-    "    if ((pc.m.y & 1u) != 0u) r = max(r, textureLod(fx, (vec2(p) + 0.5) / vec2(pc.m.zw), 0.0).a * pc.k.y);\n"
-    "    imageStore(outm, p, vec4(min(r, 0.9)));\n"
+    "    if (pc.k.w > 0.0) {\n"
+    "        ivec2 e = ivec2(pc.m.zw) - 1, q = ivec2(floor(vec2(p) + 0.5 + texelFetch(mv, p, 0).xy));\n"
+    "        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThanEqual(q, e))) {\n"
+    "            float n = 0.0, w = 0.0;\n"
+    "            for (int i = 0; i < 9; i++) {\n"
+    "                ivec2 o = ivec2(i % 3, i / 3) - 1;\n"
+    "                n = max(n, bright(texelFetch(now, clamp(p + o, ivec2(0), e), 0).rgb));\n"
+    "                w = max(w, bright(texelFetch(last, clamp(q + o, ivec2(0), e), 0).rgb));\n"
+    "            }\n"
+    "            float f = max(bright(texelFetch(now, p, 0).rgb) - w, bright(texelFetch(last, q, 0).rgb) - n);\n"
+    "            light = max(light, min(smoothstep(0.10, 0.30, f) * pc.k.w, 0.9 + 0.1 * smoothstep(0.30, 0.55, f)));\n"
+    "        }\n"
+    "    }\n"
+    "    imageStore(outm, p, vec4(max(min(r, 0.9), min(light, pc.top.x))));\n"
     "}\n";
 static int react_init(void)
 {
     if (F2R.tried) return F2R.pipe != VK_NULL_HANDLE;
     F2R.tried = 1;
     const char* e = getenv("PS3RECOMP_UP_FSR2_REACT");
-    F2R.bits = 0x80u; F2R.value = F2R.self_value = 0.6f; F2R.fx = 1.0f;
-    if (e && *e) { char* q; F2R.bits = (unsigned)strtoul(e, &q, 0); if (*q == ',') F2R.value = strtof(q + 1, &q);
-                   F2R.self_value = *q == ',' ? strtof(q + 1, NULL) : F2R.value; }
+    F2R.bits = 0x80u; F2R.value = 0.6f; F2R.fx = F2R.add = F2R.light = F2R.top = 1.0f; F2R.ramp = 0.5f;
+    F2R.value2 = 0.0f;
+    if (e && *e) {
+        char* q; F2R.bits = (unsigned)strtoul(e, &q, 0) & 0xFFu;
+        if (*q == ',') F2R.value = strtof(q + 1, &q);
+        if (*q == ',') { F2R.bits |= ((unsigned)strtoul(q + 1, &q, 0) & 0xFFu) << 8; F2R.value2 = *q == ',' ? strtof(q + 1, NULL) : F2R.value; }
+    }
     const char* f = getenv("PS3RECOMP_UP_REACT_FX");
-    if (f && *f) F2R.fx = strtof(f, NULL);
-    if (!F2R.bits && F2R.fx <= 0.0f) { PFX_LOG("[up] reactive mask off (PS3RECOMP_UP_FSR2_REACT=0, PS3RECOMP_UP_REACT_FX=0)\n"); return 0; }
+    if (f && *f) { char* q; F2R.fx = strtof(f, &q); if (*q == ',') F2R.add = strtof(q + 1, NULL); }
+    const char* g = getenv("PS3RECOMP_UP_REACT_LIGHT");
+    if (g && *g) F2R.light = strtof(g, NULL);
+    const char* t = getenv("PS3RECOMP_UP_REACT_MAX");
+    if (t && *t) F2R.top = strtof(t, NULL);
+    const char* m1 = getenv("PS3RECOMP_UP_REACT_RAMP");
+    if (m1 && *m1) F2R.ramp = strtof(m1, NULL);
+    F2R.ramp = F2R.ramp < 0.0f ? 0.0f : F2R.ramp > 1.0f ? 1.0f : F2R.ramp;
+    F2R.top = F2R.top < 0.0f ? 0.0f : F2R.top > 1.0f ? 1.0f : F2R.top;
+    if (!F2R.bits && F2R.fx <= 0.0f && F2R.light <= 0.0f) {
+        PFX_LOG("[up] reactive mask off (PS3RECOMP_UP_FSR2_REACT=0, PS3RECOMP_UP_REACT_FX=0, PS3RECOMP_UP_REACT_LIGHT=0)\n"); return 0; }
     static uint32_t spv[1u << 13];
     uint32_t n = 0; char log[1024];
     if (rsx_glsl_to_spirv(kFsr2ReactCS, RSX_SHADER_STAGE_COMPUTE, spv, 1u << 13, &n, log, sizeof log) || !n) {
         PFX_LOG("[up] reactive mask shader: %s\n", log); return 0; }
-    VkDescriptorSetLayoutBinding b[4] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-                                          { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    VkDescriptorSetLayoutBinding b[6] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
                                           { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-                                          { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
-    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b };
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };
-    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 },
-                                   { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 } };   /* 8 sets in turn: none is rewritten while a frame reads it */
-    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8, .poolSizeCount = 3, .pPoolSizes = ps };
+                                          { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+                                          { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+                                          { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+                                          { 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 48 };
+    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 * MV_SETS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MV_SETS },
+                                   { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MV_SETS } };
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MV_SETS, .poolSizeCount = 3, .pPoolSizes = ps };
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)n * 4u, .pCode = spv };
     VkShaderModule m = VK_NULL_HANDLE;
     if (qvkCreateDescriptorSetLayout(P.dev, &lci, NULL, &F2R.dsl) != VK_SUCCESS) return 0;
@@ -650,68 +705,138 @@ static int react_init(void)
         .layout = F2R.pl };
     const VkResult r = qvkCreateComputePipelines(P.dev, P.cache, 1, &cci, NULL, &F2R.pipe);
     qvkDestroyShaderModule(P.dev, m, NULL);
-    const VkDescriptorSetLayout l8[8] = { F2R.dsl, F2R.dsl, F2R.dsl, F2R.dsl, F2R.dsl, F2R.dsl, F2R.dsl, F2R.dsl };
+    VkDescriptorSetLayout sl[MV_SETS];
+    for (uint32_t k = 0; k < MV_SETS; k++) sl[k] = F2R.dsl;
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = F2R.pool,
-                                        .descriptorSetCount = 8, .pSetLayouts = l8 };
-    if (r != VK_SUCCESS || qvkAllocateDescriptorSets(P.dev, &dai, F2R.ring) != VK_SUCCESS) {
+                                        .descriptorSetCount = MV_SETS, .pSetLayouts = sl };
+    if (r != VK_SUCCESS || qvkAllocateDescriptorSets(P.dev, &dai, F2R.set) != VK_SUCCESS) {
         if (F2R.pipe) qvkDestroyPipeline(P.dev, F2R.pipe, NULL);
         F2R.pipe = VK_NULL_HANDLE; return 0; }
-    PFX_LOG("[up] reactive mask: characters (stencil 0x%02X) %.2f, particle layer x %.2f (PS3RECOMP_UP_FSR2_REACT, PS3RECOMP_UP_REACT_FX)\n",
-            F2R.bits, (double)F2R.value, (double)F2R.fx);
+    PFX_LOG("[up] reactive mask: by the stencil 0x%02X %.2f, 0x%02X %.2f, particle layer x %.2f, its light x %.2f, light that comes and goes x %.2f, light up to %.2f "
+            "(PS3RECOMP_UP_FSR2_REACT, PS3RECOMP_UP_REACT_FX, PS3RECOMP_UP_REACT_LIGHT, PS3RECOMP_UP_REACT_MAX)\n",
+            F2R.bits & 0xFFu, (double)F2R.value, F2R.bits >> 8, (double)F2R.value2, (double)F2R.fx, (double)F2R.add, (double)F2R.light, (double)F2R.top);
     return 1;
+}
+/* [drs] the mask's image per step (vk_postfx_steps) */
+static pfx_image s_react_step[PFX_STEPS], s_react_other;
+static int react_is_step(void)
+{
+    for (int k = 0; k < PFX_STEPS; k++) if (F2R.img.img && s_react_step[k].img == F2R.img.img) return 1;
+    return 0;
+}
+static void react_steps_free(void)
+{
+    if (react_is_step()) F2R.img = s_react_other;
+    memset(&s_react_other, 0, sizeof s_react_other);
+    for (int k = 0; k < PFX_STEPS; k++) pfx_image_destroy(&s_react_step[k]);
+}
+static void react_steps_make(VkCommandBuffer cmd)
+{
+    for (int k = 0; k < s_steps.n; k++)
+        if (!s_react_step[k].img && !pfx_image_make(&s_react_step[k], VK_FORMAT_R8_UNORM, s_steps.w[k], s_steps.h[k],
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_NULL_HANDLE))
+            pfx_to_general(cmd, s_react_step[k].img);
+}
+static void react_step_pick(VkCommandBuffer cmd, uint32_t w, uint32_t h)
+{
+    if (!s_steps.n || (F2R.img.w == w && F2R.img.h == h)) return;
+    int at = -1;
+    for (int k = 0; k < s_steps.n; k++) if (s_steps.w[k] == w && s_steps.h[k] == h) at = k;
+    if (at >= 0) {
+        react_steps_make(cmd);
+        if (!s_react_step[at].img) return;
+        if (!react_is_step()) s_react_other = F2R.img;
+        F2R.img = s_react_step[at];
+    } else if (react_is_step())
+        F2R.img = s_react_other;
+}
+
+/* This picture's colour (RGBA8, the size of the next vk_postfx_reactive) and its vectors, for the light that comes and goes; go_on = 0:
+ * the last picture is not the one before this one (a cut, a gap). To be given before every vk_postfx_reactive: it is used once. */
+void vk_postfx_reactive_light(VkImage color, VkImageView color_view, VkImageView mv, int go_on)
+{
+    F2R.in.img = color; F2R.in.view = color_view; F2R.in.mv = mv; F2R.in.go_on = go_on;
+}
+/* the copy of the last picture's colour, large enough for every step of the dynamic resolution; 0 = there is none to go by */
+static int react_last(VkCommandBuffer cmd, uint32_t rw, uint32_t rh)
+{
+    if (!F2R.in.img || !F2R.in.view || !F2R.in.mv || F2R.light <= 0.0f) { F2R.lw = 0; return 0; }
+    if (F2R.last.w < rw || F2R.last.h < rh) {
+        uint32_t w = rw, h = rh;
+        for (int k = 0; k < s_steps.n; k++) { if (s_steps.w[k] > w) w = s_steps.w[k]; if (s_steps.h[k] > h) h = s_steps.h[k]; }
+        vk_dev_idle(P.dev);
+        pfx_image_destroy(&F2R.last);
+        F2R.lw = 0;
+        if (pfx_image_make(&F2R.last, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_NULL_HANDLE)) {
+            PFX_LOG("[up] reactive mask: no video memory for the last picture, so without the light that comes and goes\n");
+            F2R.light = 0.0f; return 0;
+        }
+        pfx_to_general(cmd, F2R.last.img);
+    }
+    return F2R.in.go_on && F2R.lw == rw && F2R.lh == rh;
 }
 int vk_postfx_reactive(VkCommandBuffer cmd, VkImageView stencil, VkImageView particles, uint32_t rw, uint32_t rh,
                        VkImage* img, VkImageView* view)
 {
     *img = VK_NULL_HANDLE; *view = VK_NULL_HANDLE;
     if (!P.ok || !stencil || !react_init()) return 0;
+    react_step_pick(cmd, rw, rh);                   /* [drs] */
     if (F2R.img.w != rw || F2R.img.h != rh) {
         vk_dev_idle(P.dev);
         pfx_image_destroy(&F2R.img);
         if (pfx_image_make(&F2R.img, VK_FORMAT_R8_UNORM, rw, rh,
-                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_NULL_HANDLE)) return 0;
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT /* (guns) vk_gfx_mask */, VK_NULL_HANDLE)) return 0;
         pfx_to_general(cmd, F2R.img.img);
     }
-    const int fx = particles && F2R.fx > 0.0f;
-    F2R.set = F2R.ring[F2R.ri++ & 7u];
-    static int rdbg = -1;                          /* PS3RECOMP_UP_REACT_DEBUG=1: the stencil itself, 2: the mask (a check) */
-    if (rdbg < 0) { const char* de = getenv("PS3RECOMP_UP_REACT_DEBUG"); rdbg = de ? atoi(de) : 0; }
-    const int til = M.own_ok && M.tile.view;
-    VkDescriptorImageInfo ii[4] = { { VK_NULL_HANDLE, stencil, VK_IMAGE_LAYOUT_GENERAL },
+    const int fx = particles && F2R.fx > 0.0f, light = react_last(cmd, rw, rh);
+    const VkDescriptorSet set = F2R.set[F2R.n % MV_SETS];   /* (vk_motion.inc's note) */
+    VkDescriptorImageInfo ii[6] = { { VK_NULL_HANDLE, stencil, VK_IMAGE_LAYOUT_GENERAL },
                                     { VK_NULL_HANDLE, F2R.img.view, VK_IMAGE_LAYOUT_GENERAL },
-                                    { P.linear, fx ? particles : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL },   /* (not read without fx) */
-                                    { P.linear, til ? M.tile.view : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL } };
-    VkWriteDescriptorSet w[4] = {
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = F2R.set, .dstBinding = 3, .descriptorCount = 1,
-          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[3] },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = F2R.set, .dstBinding = 0, .descriptorCount = 1,
+                                    { P.linear, fx ? particles : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL },     /* (not read without fx) */
+                                    { VK_NULL_HANDLE, light ? F2R.in.view : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL },
+                                    { VK_NULL_HANDLE, light ? F2R.last.view : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL },
+                                    { VK_NULL_HANDLE, light ? F2R.in.mv : F2R.img.view, VK_IMAGE_LAYOUT_GENERAL } };
+    VkWriteDescriptorSet w[6] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
           .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii[0] },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = F2R.set, .dstBinding = 1, .descriptorCount = 1,
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[1] },
-        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = F2R.set, .dstBinding = 2, .descriptorCount = 1,
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1,
           .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[2] } };
-    qvkUpdateDescriptorSets(P.dev, 4, w, 0, NULL);
-    struct { uint32_t m[4]; float k[4]; } pc = { { F2R.bits, (uint32_t)fx | (uint32_t)til << 1 | (uint32_t)mv_self() << 8, rw, rh }, { F2R.value, F2R.fx, rdbg == 1 ? 1.0f : 0.0f, F2R.self_value } };
+    for (uint32_t k = 3; k < 6u; k++)
+        w[k] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = k, .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii[k] };
+    qvkUpdateDescriptorSets(P.dev, 6, w, 0, NULL);
+    const struct { uint32_t m[4]; float k[4], top[4]; } pc = { { F2R.bits, (uint32_t)fx, rw, rh }, { F2R.value, F2R.fx, F2R.add, light ? F2R.light : 0.0f }, { F2R.top, F2R.ramp, F2R.value2 } };
     pfx_barrier(cmd);
     qvkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F2R.pipe);
-    qvkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F2R.pl, 0, 1, &F2R.set, 0, NULL);
+    qvkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F2R.pl, 0, 1, &set, 0, NULL);
     qvkCmdPushConstants(cmd, F2R.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     qvkCmdDispatch(cmd, (rw + 7u) / 8u, (rh + 7u) / 8u, 1);
     pfx_barrier(cmd);
+    if (F2R.last.img && F2R.in.img && F2R.light > 0.0f) {      /* the next picture's last one */
+        const VkImageCopy c = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { rw, rh, 1 } };
+        qvkCmdCopyImage(cmd, F2R.in.img, VK_IMAGE_LAYOUT_GENERAL, F2R.last.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        F2R.lw = rw; F2R.lh = rh;
+    }
+    memset(&F2R.in, 0, sizeof F2R.in);
     if (F2R.n++ == 0u) PFX_LOG("[up] reactive mask: first pass %ux%u%s\n", rw, rh, fx ? " with the particle layer" : " (no particle layer bound)");
     *img = F2R.img.img; *view = F2R.img.view;
     return 1;
 }
 
+/* tried and given up (no video memory for its images, a pipeline that cannot be built): it does not run again */
+int vk_postfx_fsr2_dead(void) { return F2.tried && !F2.ok; }
 int vk_postfx_fsr2(VkCommandBuffer cmd, VkImageView color, VkImageView depth, VkImageView mv, VkImageView react,
                    uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, const float cam[6], int reset,
                    VkImage* out, uint32_t* ow, uint32_t* oh)
 {
     if (!fsr2_init() || !color || !depth || !mv) return 0;
-    if (F2.rw != rw || F2.rh != rh || F2.dw != dw || F2.dh != dh) {
+    const uint32_t mw = s_fsr2_max_w > rw ? s_fsr2_max_w : rw, mh = s_fsr2_max_h > rh ? s_fsr2_max_h : rh;
+    if (F2.rw != mw || F2.rh != mh || F2.dw != dw || F2.dh != dh) {
         vk_dev_idle(P.dev);
         fsr2_free_images();
-        if (fsr2_images(rw, rh, dw, dh)) { fsr2_free_images(); F2.ok = 0; return 0; }
+        if (fsr2_images(mw, mh, dw, dh)) { fsr2_free_images(); F2.ok = 0; return 0; }
         F2.first = 1; F2.luts_done = 0;
         PFX_LOG("[up] FSR 2: %ux%u -> %ux%u\n", rw, rh, dw, dh);
     }
@@ -744,11 +869,12 @@ int vk_postfx_fsr2(VkCommandBuffer cmd, VkImageView color, VkImageView depth, Vk
     /* the constants (fsr2Dispatch) */
     fsr2_consts* c = &F2.c;
     const float n = cam[0], f = cam[1], tx = cam[2], ty = cam[3];
-    c->renderSize[0] = c->maxRenderSize[0] = c->inputColorResourceDimensions[0] = (int32_t)rw;
-    c->renderSize[1] = c->maxRenderSize[1] = c->inputColorResourceDimensions[1] = (int32_t)rh;
+    c->renderSize[0] = c->inputColorResourceDimensions[0] = (int32_t)rw;
+    c->renderSize[1] = c->inputColorResourceDimensions[1] = (int32_t)rh;
+    c->maxRenderSize[0] = (int32_t)F2.rw; c->maxRenderSize[1] = (int32_t)F2.rh;
     c->displaySize[0] = (int32_t)dw; c->displaySize[1] = (int32_t)dh;
     c->lumaMipLevelToUse = 4;
-    c->lumaMipDimensions[0] = (int32_t)((float)rw / 32.0f); c->lumaMipDimensions[1] = (int32_t)((float)rh / 32.0f);
+    c->lumaMipDimensions[0] = (int32_t)((float)F2.rw / 32.0f); c->lumaMipDimensions[1] = (int32_t)((float)F2.rh / 32.0f);
     c->frameIndex = reset ? 0 : c->frameIndex + 1;
     const float fq = f / (n - f);
     c->deviceToViewDepth[0] = -fq; c->deviceToViewDepth[1] = fq * n;
@@ -799,115 +925,9 @@ int vk_postfx_fsr2(VkCommandBuffer cmd, VkImageView color, VkImageView depth, Vk
     return 1;
 }
 
-/* [up] PS3RECOMP_UP_CHARCLAMP=<stencil bits> (28/12; inFamous 1's launcher: 1 = people and Cole; 0 / unset = off): after a
- * temporal upscaler, a character's pixel may only keep a colour this frame's picture has round it. A person turning the
- * head has no vector that fits: the old face stayed printed on the hair and neck ("two faces"), and the reactive mask is
- * only a hint. The limits: the 3x3 render pixels round the spot, and their mean +- 1.5 deviations.
- * PS3RECOMP_UP_CHARCLAMP_DEBUG=1 paints what it changed by more than 0.04 red; =2 paints every pixel it looks at blue; =3 goes on and off by the second. */
-static const char kCharClampCS[] =
-    "#version 450\n"
-    "#extension GL_EXT_samplerless_texture_functions : require\n"
-    "layout(local_size_x = 8, local_size_y = 8) in;\n"
-    "layout(set = 0, binding = 0) uniform utexture2D st;\n"
-    "layout(set = 0, binding = 1) uniform texture2D cur;\n"
-    "layout(set = 0, binding = 2, rgba8) uniform image2D img;\n"
-    "layout(push_constant) uniform PC { uvec4 m; uvec4 d; } pc;\n"   /* render w h, out w h; bits, debug */
-    "const ivec2 kO[13] = ivec2[13](ivec2(0), ivec2(1,0), ivec2(-1,0), ivec2(0,1), ivec2(0,-1), ivec2(3,0), ivec2(-3,0), ivec2(0,3), ivec2(0,-3),\n"
-    "                               ivec2(2,2), ivec2(-2,2), ivec2(2,-2), ivec2(-2,-2));\n"
-    "void main() {\n"
-    "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
-    "    if (p.x >= int(pc.m.z) || p.y >= int(pc.m.w)) return;\n"
-    "    if (pc.d.y >= 3u && p.y < 16 && abs(p.x - int(pc.m.z) / 2) < 8) { imageStore(img, p, vec4(0.0, 1.0, 0.0, 1.0)); return; }\n"
-    "    if (pc.d.y == 4u) return;\n"
-    "    ivec2 lim = ivec2(pc.m.xy) - 1;\n"
-    "    ivec2 q = ivec2((vec2(p) + 0.5) * vec2(pc.m.xy) / vec2(pc.m.zw));\n"
-    "    bool on = false;\n"
-    "    for (int i = 0; i < 13 && !on; i++) on = (texelFetch(st, clamp(q + kO[i], ivec2(0), lim), 0).r & pc.d.x) != 0u;\n"
-    "    if (!on) return;\n"
-    "    vec3 lo = vec3(1.0), hi = vec3(0.0), a = vec3(0.0), a2 = vec3(0.0);\n"
-    "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
-    "        vec3 c = texelFetch(cur, clamp(q + ivec2(x, y), ivec2(0), lim), 0).rgb;\n"
-    "        lo = min(lo, c); hi = max(hi, c); a += c; a2 += c * c;\n"
-    "    }\n"
-    "    a /= 9.0; vec3 s = 1.5 * sqrt(max(a2 / 9.0 - a * a, vec3(0.0))) + 0.012;\n"
-    "    vec4 o = imageLoad(img, p);\n"
-    "    vec3 c = clamp(o.rgb, max(lo - 0.012, a - s), min(hi + 0.012, a + s));\n"
-    "    if (pc.d.y == 2u) c.b = 1.0;\n"
-    "    if ((pc.d.y == 1u || pc.d.y == 2u) && any(greaterThan(abs(c - o.rgb), vec3(pc.d.y == 2u ? 2.0 : 0.04)))) c = vec3(1.0, 0.0, 0.0);\n"
-    "    imageStore(img, p, vec4(c, o.a));\n"
-    "}\n";
-static struct { int tried; unsigned bits, dbg, ri; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSetLayout dsl;
-                VkDescriptorPool pool; VkDescriptorSet ring[8]; } CC;
-static int char_clamp_init(void)
-{
-    if (CC.tried) return CC.pipe != VK_NULL_HANDLE;
-    CC.tried = 1;
-    const char* e = getenv("PS3RECOMP_UP_CHARCLAMP"); const char* g = getenv("PS3RECOMP_UP_CHARCLAMP_DEBUG");
-    CC.bits = e && *e ? (unsigned)strtoul(e, NULL, 0) & 255u : 0u; CC.dbg = g ? (unsigned)atoi(g) : 0u;
-    if (!CC.bits) return 0;
-    static uint32_t spv[1u << 13];
-    uint32_t n = 0; char log[1024];
-    if (rsx_glsl_to_spirv(kCharClampCS, RSX_SHADER_STAGE_COMPUTE, spv, 1u << 13, &n, log, sizeof log) || !n) {
-        PFX_LOG("[up] character clamp shader: %s\n", log); return 0; }
-    VkDescriptorSetLayoutBinding b[3] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-                                          { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-                                          { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
-    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b };
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 } };
-    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8, .poolSizeCount = 2, .pPoolSizes = ps };
-    VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)n * 4u, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (qvkCreateDescriptorSetLayout(P.dev, &lci, NULL, &CC.dsl) != VK_SUCCESS) return 0;
-    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-                                        .pSetLayouts = &CC.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
-    if (qvkCreatePipelineLayout(P.dev, &plci, NULL, &CC.pl) != VK_SUCCESS ||
-        qvkCreateDescriptorPool(P.dev, &dpci, NULL, &CC.pool) != VK_SUCCESS) return 0;
-    const VkDescriptorSetLayout l8[8] = { CC.dsl, CC.dsl, CC.dsl, CC.dsl, CC.dsl, CC.dsl, CC.dsl, CC.dsl };
-    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = CC.pool,
-                                        .descriptorSetCount = 8, .pSetLayouts = l8 };
-    if (qvkAllocateDescriptorSets(P.dev, &dai, CC.ring) != VK_SUCCESS ||
-        qvkCreateShaderModule(P.dev, &smci, NULL, &m) != VK_SUCCESS) return 0;
-    VkComputePipelineCreateInfo cci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
-        .layout = CC.pl };
-    if (qvkCreateComputePipelines(P.dev, P.cache, 1, &cci, NULL, &CC.pipe) != VK_SUCCESS) CC.pipe = VK_NULL_HANDLE;
-    qvkDestroyShaderModule(P.dev, m, NULL);
-    if (CC.pipe) PFX_LOG("[up] characters keep only this frame's colours (stencil 0x%02X, PS3RECOMP_UP_CHARCLAMP)%s\n", CC.bits, CC.dbg ? ", a check" : "");
-    return CC.pipe != VK_NULL_HANDLE;
-}
-void vk_postfx_char_clamp(VkCommandBuffer cmd, VkImageView stencil, VkImageView cur, VkImageView img,
-                          uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh)
-{
-    if (!P.ok || !stencil || !cur || !img || !char_clamp_init()) return;
-    if (CC.dbg >= 3u && (time(NULL) & 1)) return;   /* =3: on one second, off the next (green mark = on) */
-    const VkDescriptorSet set = CC.ring[CC.ri++ & 7u];
-    VkDescriptorImageInfo ii[3] = { { VK_NULL_HANDLE, stencil, VK_IMAGE_LAYOUT_GENERAL }, { VK_NULL_HANDLE, cur, VK_IMAGE_LAYOUT_GENERAL },
-                                    { VK_NULL_HANDLE, img, VK_IMAGE_LAYOUT_GENERAL } };
-    VkWriteDescriptorSet w[3];
-    memset(w, 0, sizeof w);
-    for (uint32_t i = 0; i < 3u; i++) {
-        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = set; w[i].dstBinding = i; w[i].descriptorCount = 1;
-        w[i].descriptorType = i == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w[i].pImageInfo = &ii[i];
-    }
-    qvkUpdateDescriptorSets(P.dev, 3, w, 0, NULL);
-    const uint32_t pc[8] = { rw, rh, dw, dh, CC.bits, CC.dbg, 0, 0 };
-    pfx_barrier(cmd);
-    qvkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, CC.pipe);
-    qvkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, CC.pl, 0, 1, &set, 0, NULL);
-    qvkCmdPushConstants(cmd, CC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
-    qvkCmdDispatch(cmd, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
-    pfx_barrier(cmd);
-}
-
 static void react_shutdown(void)   /* [up] vk_postfx_reactive's objects (DLSS uses them without FSR 2) */
 {
-    if (CC.pipe) qvkDestroyPipeline(P.dev, CC.pipe, NULL);
-    if (CC.pool) qvkDestroyDescriptorPool(P.dev, CC.pool, NULL);
-    if (CC.pl) qvkDestroyPipelineLayout(P.dev, CC.pl, NULL);
-    if (CC.dsl) qvkDestroyDescriptorSetLayout(P.dev, CC.dsl, NULL);
-    memset(&CC, 0, sizeof CC);
-    pfx_image_destroy(&F2R.img);
+    pfx_image_destroy(&F2R.img); pfx_image_destroy(&F2R.last);
     if (F2R.pipe) qvkDestroyPipeline(P.dev, F2R.pipe, NULL);
     if (F2R.pool) qvkDestroyDescriptorPool(P.dev, F2R.pool, NULL);
     if (F2R.pl) qvkDestroyPipelineLayout(P.dev, F2R.pl, NULL);

@@ -33,10 +33,15 @@
  */
 
 static volatile int s_live_req;   /* a change is waiting for the next frame boundary */
-static void vk_live_resized(void) { if (s_up.on) __atomic_store_n(&s_live_req, 1, __ATOMIC_RELEASE); }   /* vk_swapchain_lost: a new window size */
 static u32 s_live_n;
 
-static int vk_live_temporal(void) { return s_up.on && (vk_postfx_upscaler() == 1 || vk_dlss_active()); }
+int vk_postfx_fsr2_dead(void);
+/* a temporal upscaler takes the picture. (2026-12-23) Not when FSR is chosen and neither AMD's nor the port's own can run
+ * (out of video memory): FSR 1 shows the frame then, and with the camera's jitter left on the whole picture trembled. */
+static int vk_live_temporal(void)
+{
+    return s_up.on && (vk_dlss_active() || (vk_postfx_upscaler() == 1 && (vk_ffxup_ready() || !vk_postfx_fsr2_dead())));
+}
 static int vk_live_jitter_on(void)
 {
     static int force = -1;
@@ -50,7 +55,20 @@ static void vk_live_gate(void)
     static int mvf = -1;
     if (mvf < 0) { const char* mv = getenv("PS3RECOMP_UP_MV"); const char* md = getenv("PS3RECOMP_UP_MV_DEBUG");
                    mvf = (mv && *mv == '1') || (md && *md && *md != '0'); }
-    rsx_draw_engine_set_up(s_up.on, vk_live_jitter_on() || mvf || (s_up.on && vk_fg_want()));   /* [fg] needs the camera with FSR 1 too: it kept the last one */
+    /* [smaat] PS3RECOMP_AA=smaat: where no split runs (an upscaler has its own anti-aliasing) and without MSAA */
+    { const char* ce = getenv("PS3_UP_CAMERA");
+      const int aat = vk_postfx_aa() == VK_POSTFX_AA_SMAAT && !s_up.on && s_ms.n <= 1u && !s_aat.dead && ce && *ce;
+      if (aat != s_aat.on) {
+          s_aat.on = aat; s_aat.done = 0; s_aat.n_fail = 0; s_up.pending = 0;
+          s_up_reset = 1; s_ub_init = 0; VK_FD_BUMP(1);   /* a new history; the textures' mip bias again */
+          VK_LOG("[smaat] %s\n", aat ? "on: SMAA + four sub-pixel camera positions + the temporal resolve" : "off");
+      } else if (!aat && vk_postfx_aa() == VK_POSTFX_AA_SMAAT) {
+          static int said;
+          if (!said) { said = 1; VK_LOG("[smaat] not with %s: SMAA 1x\n", s_up.on ? "an upscaler (it anti-aliases itself)" : s_ms.n > 1u ? "MSAA" : "this title or GPU"); }
+      } }
+    vk_ip_gate();                                   /* the post passes before the HUD (vk_upscale.inc) */
+    { void spu_edge_vp_jitter(int); spu_edge_vp_jitter(vk_live_jitter_on() || s_aat.on); }   /* (edgevp) */
+    rsx_draw_engine_set_up(s_up.on || s_aat.on || vk_ip_wanted(), vk_live_jitter_on() || mvf || s_aat.on || (s_up.on && vk_fg_want()));   /* [fg] */
 }
 
 static int vk_live_apply(const char* name, const char* v)
@@ -72,6 +90,7 @@ static void vk_live_init(void)
     ps3_setting_register("PS3RECOMP_RENDER_SCALE", vk_live_apply_scale);
     ps3_setting_register("PS3RECOMP_UPSCALE_MODE", vk_live_apply_mode);
     ps3_setting_register("PS3RECOMP_UPSCALER", vk_live_apply_tech);
+    ps3_setting_register("PS3RECOMP_UP_SCENE_FIRST", vk_up_first_apply);   /* [first] from the next picture on, nothing is rebuilt */
     vk_live_gate();
 }
 
@@ -215,25 +234,54 @@ static int vk_live_disp(void)
     }
     return 1;
 }
-static void vk_live_disp_clear(void)
+static void vk_live_clear(const vk_image* im)
 {
-    vk_barrier_image(s_res.disp.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+    vk_barrier_image(im->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
     const VkClearColorValue black = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } };
     const VkImageSubresourceRange cr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    pvkCmdClearColorImage(s_vk.cmd, s_res.disp.img, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &cr);
+    pvkCmdClearColorImage(s_vk.cmd, im->img, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &cr);
+}
+static void vk_live_disp_clear(void) { vk_live_clear(&s_res.disp); }
+
+/* [wide] The title gave its cameras another shape while the game runs (ps3_aspect_follow, vk_postfx.c): the width they have now, or 0 =
+ * the one the targets are made for. */
+static u32 vk_live_shape(void)
+{
+    unsigned cw = 0, ch = 0;
+    if (!ps3_aspect_game(&cw, &ch) || ch != s_vk.height || cw == vk_wide_guest_w() || cw * 2u < s_vk.width || cw > 4u * s_vk.width) return 0;
+    return cw;
+}
+/* ... taken over by a rebuild. From the first other shape on the wide path stays: at 16:9 it gives the same pixels. The bars' source is
+ * made then (0 = made, *clear = to be cleared in the rebuild's commands). */
+static void vk_live_wide(int* clear)
+{
+    const u32 cw = vk_live_shape();
+    *clear = 0;
+    if (!cw) return;
+    s_wide.on = 1; s_wide.cw = cw; s_wide.pin = s_wide.move = s_wide.bars = 0;
+    if (!s_wide.black.img)
+        *clear = !vk_create_image(&s_wide.black, VK_FORMAT_R8G8B8A8_UNORM, 8u, 8u, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                  VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
+static u32 s_live_was_q, s_live_nfail;   /* the last rebuild: the scale before it (twelfths); targets that could not be made */
 static void vk_live_rebuild(void)
 {
+    s_live_nfail = 0;
+    s_ia.drop = 1;                                  /* (hitch20) the targets made ahead are of the old size */
+    vk_drs_to_setting();                            /* [drs] the setting's size, */
+    vk_drs_drop();                                  /* and back to one copy each: remade below */
+    vk_postfx_views_gone();                         /* the display image and the split's input go: their handles may come back */
     const double t0 = (double)clock() / (double)CLOCKS_PER_SEC;
     const int was_on = s_res.on, was_split = s_up.on;
-    const u32 was_q = s_res.on ? s_res.q : 12u;
+    const u32 was_q = s_live_was_q = s_res.on ? s_res.q : 12u;
     VK_LOG("[live] a resolution / upscaler change: rebuilding between frames (render scale %.2f, mode %d%%, upscaler %d)\n",
            (double)vk_postfx_render_scale_wanted(), vk_postfx_upscale_mode(), vk_postfx_upscaler());
     /* [up] the split's own images go; its twins are remade at the next composite */
     for (u32 i = 0; i < s_eng_bound.nrt && i < RSX_BE_MAX_COLOR_TARGETS; i++)
         if (s_up.hi && s_eng_bound.rt[i] == s_up.hi) s_eng_bound.rt[i] = s_up.src;
     s_up.src = s_up.hi = s_up.pending = 0;
+    vk_up_scene_drop();
     for (u32 k = 0; k < 4u; k++)
         if (s_up.tw[k].hi) { const u32 hi = s_up.tw[k].hi; s_up.tw[k].src = s_up.tw[k].hi = 0; vk_eng_release(NULL, hi); }
     if (s_up.dh.img || s_up.dh.view) vk_destroy_image(&s_up.dh);
@@ -243,6 +291,8 @@ static void vk_live_rebuild(void)
     vk_pass_drop_light();
     vk_pass_drop_ssao();                            /* (and the Lighting page's full-res chain) */
     if (s_lp.tone_fb) { pvkDestroyFramebuffer(s_vk.device, s_lp.tone_fb, NULL); s_lp.tone_fb = VK_NULL_HANDLE; s_lp.tone_fb_img = VK_NULL_HANDLE; }
+    int bars_new = 0;
+    vk_live_wide(&bars_new);                        /* [wide] the cameras' shape, if it is another one now */
     /* the new scale, as vk_res_init finds it */
     u32 q = (u32)(vk_postfx_render_scale_wanted() * 12.0f + 0.5f);
     if (q < 12u) q = 12u;
@@ -254,6 +304,7 @@ static void vk_live_rebuild(void)
         vk_postfx_split_active(0);
         vk_postfx_render_scale_active(1.0f);
         vk_live_gate();
+        vk_drs_reset();
         VK_LOG("[live] upscaler %d, 720p: nothing to rebuild\n", vk_postfx_upscaler());
         return;
     }
@@ -272,7 +323,9 @@ static void vk_live_rebuild(void)
     if (!dead || vk_begin()) { free(dead); VK_LOG("[live] no command buffer: the change waits for a restart\n"); return; }
     /* from here to the submit nothing is destroyed (a destroy may submit the batch under the recording) */
     nmade = vk_live_resize_all(dead, cap, &ndead, &nfail);
+    s_live_nfail = nfail + (u32)disp_bad;
     if (disp > 0) vk_live_disp_clear();
+    if (bars_new) vk_live_clear(&s_wide.black);
     vk_barrier_all();
     if (s_batch.recording) vk_batch_flush(); else vk_submit_and_wait();
     if (s_vk.device && pvkDeviceWaitIdle) pvkDeviceWaitIdle(s_vk.device);
@@ -286,9 +339,11 @@ static void vk_live_rebuild(void)
     /* what reads the scale */
     rsx_fp_set_wpos_scale_xy(s_res.sx, s_res.s);
     vk_postfx_aspect_active(s_res.sx / s_res.s);
+    rsx_draw_engine_set_wide();                     /* [wide] is there a HUD to keep 16:9 now? */
     vk_postfx_render_scale_active(s_res.s);
     { void spu_edge_vp_set(float, float); spu_edge_vp_set(s_res.sx, s_res.s); }   /* (edgevp) */
     vk_up_init_done();
+    vk_drs_reset();                                 /* [drs] the ladder from the new setting */
     s_jit_phases = 0;                               /* [up] the jitter's phases and size, again */
     s_ub_init = 0;                                  /* [up] the temporal upscaler's mip bias, again */
     s_up_reset = 1;                                 /* [up] FSR 2 / DLSS drop their history once */
@@ -298,11 +353,31 @@ static void vk_live_rebuild(void)
            "upscaler %s: %u targets remade%s%s in %.0f ms\n",
            (was_q * 100u + 6u) / 12u, (q * 100u + 6u) / 12u, vk_res_px_x(s_res.gw), vk_res_px(s_res.gh), s_res.dw, s_res.dh,
            was_split ? "on" : "off", s_up.on ? "on" : "off",
-           !s_up.on ? "none (no split)" : vk_postfx_upscaler_setting() == 3 ? (vk_dlss_active() ? "Auto: DLSS" : "Auto: FSR 3.1 (else 2.2)") :
+           !s_up.on ? "none (no split)" : !vk_postfx_camera() ? "FSR 1" : vk_postfx_upscaler_setting() == 3 ? (vk_dlss_active() ? "Auto: DLSS" : "Auto: FSR 3.1 (else 2.2)") :
            vk_postfx_upscaler() == 1 ? "FSR 3.1 (else 2.2)" : vk_dlss_active() ? "DLSS" :
            vk_postfx_upscaler() == 2 ? "FSR 1 (DLSS unavailable)" : "FSR 1",
            nmade, nfail ? " (some FAILED: out of video memory?)" : "", disp_bad ? " (no display image!)" : "",
            ((double)clock() / (double)CLOCKS_PER_SEC - t0) * 1000.0);
+}
+
+/* (2026-12-23) Out of video memory in a rebuild: some targets have the new size, the others still the old one, and a draw into
+ * several of them (the G-buffer) takes them all for the first one's size: a framebuffer larger than its images, a lost device.
+ * Back to the scale before the change -- its memory was just given back -- else to 720p, before anything is drawn. */
+static void vk_live_undo(void)
+{
+    const u32 back = s_live_was_q;
+    int k = 0;
+    for (; s_live_nfail && k < 2; k++) {
+        char v[16];
+        snprintf(v, sizeof v, "%.4f", k ? 1.0 : (double)back / 12.0);
+        VK_LOG("[live] no video memory for %u target(s) at the new size: back to render scale %s, no upscaler\n", s_live_nfail, v);
+        vk_postfx_set_named("PS3RECOMP_UPSCALE_MODE", "off");
+        vk_postfx_set_named("PS3RECOMP_RENDER_SCALE", v);
+        vk_batch_flush();
+        if (pvkDeviceWaitIdle) pvkDeviceWaitIdle(s_vk.device);
+        vk_live_rebuild();
+    }
+    if (k) vk_overlay_notice_for("Not enough video memory for that resolution: a lower one is used.", 6.0);
 }
 
 /* rsx_vulkan_backend_present, after the engine's present: the frame boundary. */
@@ -314,9 +389,7 @@ static void vk_live_test(void)
     static double t0;
     if (e == (const char*)1) e = getenv("PS3RECOMP_LIVE_TEST");
     if (!e || !*e) return;
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    const double now = (double)ps3_ft_now() * 1e-9;             /* (not the PC's clock: Windows sets that while the game runs) */
     if (t0 == 0.0) t0 = now;
     const double n = now - t0;
     if (n < strtod(e, NULL)) return;
@@ -337,6 +410,21 @@ static void vk_live_test(void)
 
 static void vk_live_tick(void)
 {
+    { static int aa = -1;                            /* [smaat] PS3RECOMP_AA is live: the jitter, the camera, the mip bias with it */
+      static int dead, tmp;                          /* tmp: an upscaler gave up (vk_live_temporal) */
+      const int now = vk_postfx_aa(), t = vk_live_temporal() | vk_fg_want() << 1;   /* [fg] it reads the vectors too */
+      if (__builtin_expect(aa != now || dead != s_aat.dead || tmp != t, 0)) {
+          if (aa >= 0 && s_vk.eng_active) {
+              if (s_tq.running && !t_tq_worker) vk_tq_sync();
+              if (tmp != t) { s_ub_init = 0; VK_FD_BUMP(1); }   /* the textures' mip bias with it */
+              vk_live_gate();
+          }
+          aa = now; dead = s_aat.dead; tmp = t;
+      } }
+    if (s_live_on && s_vk.eng_active) {             /* [wide] a window of another shape: the title is asked, and followed */
+        ps3_aspect_follow(s_vk.sc_extent.width, s_vk.sc_extent.height);
+        if (__builtin_expect(vk_live_shape() != 0, 0)) __atomic_store_n(&s_live_req, 1, __ATOMIC_RELEASE);
+    }
     if (__builtin_expect(!__atomic_load_n(&s_live_req, __ATOMIC_ACQUIRE), 1)) return;
     __atomic_store_n(&s_live_req, 0, __ATOMIC_RELEASE);
     if (!s_vk.eng_active || !s_vk.device) return;
@@ -346,5 +434,6 @@ static void vk_live_tick(void)
     vk_batch_flush();
     if (pvkDeviceWaitIdle) pvkDeviceWaitIdle(s_vk.device);
     vk_live_rebuild();
+    if (__builtin_expect(s_live_nfail != 0, 0)) vk_live_undo();
     s_tq.direct = was;
 }

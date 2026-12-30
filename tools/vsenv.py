@@ -4,7 +4,7 @@ build the port; tools/port_paths.py finds every tool).
   - The portable MSVC + Windows SDK in tools-cache (tools/fetch_tools.ps1), when they are there:
     INCLUDE, LIB and PATH set here, the way portable-msvc's setup script does. No vcvars64.bat.
     With PORT_ONLY_CACHE=1, PATH holds only the tools-cache tools and Windows' own folders.
-  - Else Visual Studio's vcvars64.bat (cached in build/vsenv.json).
+  - Else the vcvars64.bat of a Visual Studio that was set on purpose (tools/port_paths.py; cached in build/vsenv.json).
 
     from vsenv import vs_env; subprocess.run([...], env=vs_env())
     python tools/vsenv.py run <program> [args...]     runs one program in that environment
@@ -71,19 +71,45 @@ def rc_compiler():
     return rc.replace("\\", "/")        # CMake writes it into a .cmake file as is: "\i" would be an escape
 
 
+def _cached_env(vcvars):
+    """The environment kept from the last time, while it still holds: the same Visual Studio, its folders still there (an update
+    of Visual Studio puts the compiler in a folder of another version and leaves vcvars64.bat as it was), the same user."""
+    try:
+        with open(CACHE, encoding="utf-8") as f:
+            env = json.load(f)
+        if os.path.getmtime(CACHE) <= os.path.getmtime(vcvars) or env.pop("__vcvars", None) != vcvars:
+            return None
+    except (OSError, ValueError):
+        return None
+    up = {k.upper(): v for k, v in env.items()}
+    dirs = [up.get("VCTOOLSINSTALLDIR", "")] + [d for d in up.get("INCLUDE", "").split(";") if d]
+    if up.get("USERPROFILE") != os.environ.get("USERPROFILE") or not all(map(os.path.isdir, dirs)):
+        return None
+    return env
+
+
 def _vcvars_env():
     vcvars = port_paths.get("vcvars")
-    env = None
-    if os.path.isfile(CACHE) and os.path.getmtime(CACHE) > os.path.getmtime(vcvars):
-        env = json.load(open(CACHE))
-        if env.pop("__vcvars", vcvars) != vcvars:   # cached from another Visual Studio
-            env = None
+    env = _cached_env(vcvars)
     if env is None:
-        out = subprocess.run(f'cmd /c ""{vcvars}" >nul && set"', capture_output=True, text=True, shell=True).stdout
+        # /u: what cmd itself writes is UTF-16. Without it "set" writes in the console's code page: a user name in another
+        # alphabet arrives as other letters, or not at all. /d: no AutoRun commands of this PC
+        out = subprocess.run(f'cmd /u /d /s /c ""{vcvars}" >nul && set"', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL).stdout.decode("utf-16-le", "replace")
         env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("="))
-        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        json.dump(dict(env, __vcvars=vcvars), open(CACHE, "w"))
+        if any(k.upper() == "VCTOOLSINSTALLDIR" for k in env):          # (else Visual Studio is half there: nothing to keep)
+            os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+            with open(CACHE, "w", encoding="utf-8") as f:
+                json.dump(dict(env, __vcvars=vcvars), f)
     return env
+
+
+# Set for another project on this PC, these change what every compile or CMake does without a word
+FOREIGN = ("CL", "_CL_", "LINK", "_LINK_", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "RCFLAGS", "CC", "CXX", "CPATH",
+           "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS", "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR",
+           "CMAKE_GENERATOR_PLATFORM", "CMAKE_GENERATOR_TOOLSET", "CMAKE_GENERATOR_INSTANCE", "CMAKE_PREFIX_PATH",
+           "CMAKE_BUILD_TYPE", "CMAKE_BUILD_PARALLEL_LEVEL", "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER",
+           "DESTDIR", "NINJA_STATUS", "SDL3_DIR", "GLSLANG_DIR", "VERBOSE")
 
 
 def _plain(p):
@@ -97,6 +123,8 @@ def vs_env():
     llvm_bin = os.path.join(port_paths.get("llvm"), "bin")
     pk = _path_key(env)
     env[pk] = llvm_bin + os.pathsep + env.get(pk, "")
+    for k in [k for k in env if k.upper() in FOREIGN]:
+        env.pop(k)
     # The compilers' temporary files: a user name in another alphabet or with "&" in it ("C:\Users\J&J\AppData\Local
     # \Temp") is a path some of them (rc.exe, ninja's subprocesses through cmd) can't take: then the build's own
     # folder (GitHub #34; Setup builds through a plain path, tools/safe_paths.ps1 Get-BuildRoot).
@@ -129,13 +157,49 @@ def cmake_cache_fits(build):
     if made is None or norm(made) == norm(os.path.abspath(build)):
         return True
     print(f"  {os.path.basename(build)}: its build files were made in {made}: configured again here", flush=True)
+    forget_cmake(build)
+    return False
+
+
+def toolset_fits(build, env):
+    """False when what lies in build/ was compiled with the C++ headers of another MSVC than env's: linked with this one's libraries it may
+    not fit together (Microsoft promises it only for libraries at least as new as the headers). CMake's and ninja's files are deleted
+    then, so everything compiles again once. msvc.txt in the folder says which one it was. A folder from before there was that file
+    says it in CMake's words: "19.44" is the compiler of MSVC 14.44; without a cl.exe clang calls itself 19.33."""
+    import re
+    now = next((v for k, v in env.items() if k.upper() == "VCTOOLSVERSION"), "").strip("\\ ")
+    if not now:
+        return True
+    mark, was, fits = os.path.join(build, "msvc.txt"), "", True
+    if os.path.isfile(os.path.join(build, "CMakeCache.txt")):
+        if os.path.isfile(mark):
+            with open(mark, encoding="utf-8", errors="replace") as f:
+                was = f.read().strip()
+            fits = was == now
+        else:
+            import glob
+            for p in glob.glob(os.path.join(glob.escape(build), "CMakeFiles", "*", "CMakeCXXCompiler.cmake")):
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    m = re.search(r'CMAKE_CXX_SIMULATE_VERSION "19\.(\d+)', f.read())
+                if m and int(m.group(1)) > int((now.split(".") + ["0"])[1]):
+                    was, fits = "14." + m.group(1), False
+    if not fits:
+        print(f"  {os.path.basename(build)}: it was made with the C++ files of MSVC {was}, now it is {now}: compiled again", flush=True)
+        forget_cmake(build)
+    os.makedirs(build, exist_ok=True)
+    with open(mark, "w", encoding="utf-8") as f:
+        f.write(now + "\n")
+    return fits
+
+
+def forget_cmake(build):
+    """Without CMake's own files and ninja's lists a folder is configured and compiled from the start."""
     for n in ("CMakeCache.txt", "build.ninja", ".ninja_log", ".ninja_deps", "cmake_install.cmake"):
         p = os.path.join(build, n)
         if os.path.isfile(p):
             os.remove(p)
     import shutil
     shutil.rmtree(os.path.join(build, "CMakeFiles"), ignore_errors=True)
-    return False
 
 
 if __name__ == "__main__":

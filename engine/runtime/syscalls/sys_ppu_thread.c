@@ -179,6 +179,19 @@ int32_t ppu_thread_priority_of(uint64_t thread_id)
 /* ---------------------------------------------------------------------------
  * Host thread entry point
  * -----------------------------------------------------------------------*/
+/* A detached thread ends (table locked): its two Windows handles are closed with its slot. The game starts one such
+ * thread for every save, and each left both behind. */
+static void detached_close_locked(ppu_thread_info* t)
+{
+#ifdef _WIN32
+    if (t->host_thread) CloseHandle(t->host_thread);   /* the handle only: the thread runs to its end */
+    if (t->finish_event) CloseHandle(t->finish_event);
+    t->host_thread = NULL; t->finish_event = NULL;
+#else
+    (void)t;
+#endif
+}
+
 #ifdef _WIN32
 static DWORD WINAPI ppu_host_thread_proc(LPVOID param)
 #else
@@ -280,12 +293,19 @@ static void* ppu_host_thread_proc(void* param)
     info->exit_status = (int64_t)info->ctx.gpr[3];
 
     if (info->state == PPU_THREAD_STATE_DETACHED) {
-        /* Detached threads self-clean */
+        /* Detached threads self-clean: nobody joins one, so there is nobody to signal, and the slot may have its next
+         * owner the moment the table is unlocked (touch nothing of it after) */
+        detached_close_locked(info);
         info->state = PPU_THREAD_STATE_FREE;
         stack_pool_put_locked(info);   /* its guest code has ended */
-    } else {
-        info->state = PPU_THREAD_STATE_FINISHED;
+        table_unlock();
+#ifdef _WIN32
+        return 0;
+#else
+        return NULL;
+#endif
     }
+    info->state = PPU_THREAD_STATE_FINISHED;
     table_unlock();
 
     /* Signal anyone waiting for join */
@@ -587,6 +607,21 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d%s\n",
             (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
             stack_size, priority, t->joinable ? "" : " detached");
+    /* PS3_BREAK_THREAD=<name>[,<n>]: stop in a debugger when the game starts that thread the n-th time (default 2), to read who asked
+     * (2026-12-18: "Game State Thread" again = the world reloads) */
+    {
+        static int s_bt_seen; const char* bt = getenv("PS3_BREAK_THREAD");
+        if (bt) {
+            const char* c = strchr(bt, ','); const size_t ln = c ? (size_t)(c - bt) : strlen(bt); const int nth = c ? atoi(c + 1) : 2;
+            if (strlen(t->name) == ln && !memcmp(t->name, bt, ln) && ++s_bt_seen >= nth) { fflush(stderr);
+#ifdef _WIN32
+                __debugbreak();
+#else
+                __builtin_debugtrap();
+#endif
+            }
+        }
+    }
     /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
      * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
      * the worker dispatches its job on a null object -> construction never runs. */
@@ -626,7 +661,11 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * each miss is an audible gap. A mild boost, not TIME_CRITICAL: these
      * threads sleep between polls.
      * ponytail: two host levels only; map the full range if a title needs it. */
-    if (priority < 256)
+    /* PS3_GUEST_PRIO=0: none is raised. In the first inFAMOUS these are 16 threads (files, the films, the job system's own), none
+     * of its sound; on few cores they stand on the same level as the main thread. */
+    static int s_raise = -1;                              /* (under the table's lock) */
+    if (s_raise < 0) { const char* e = getenv("PS3_GUEST_PRIO"); s_raise = !(e && *e == '0'); }
+    if (priority < 256 && s_raise)
         SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
 #else
     /* Same reservation, for the same reason. This is the HOST stack the
@@ -746,6 +785,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
     if (t) {
         t->exit_status = (int64_t)status;
         if (t->state == PPU_THREAD_STATE_DETACHED) {
+            detached_close_locked(t);
             t->state = PPU_THREAD_STATE_FREE;
             stack_pool_put_locked(t);  /* it never returns to guest code */
         } else {
@@ -753,7 +793,7 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
         }
 
 #ifdef _WIN32
-        SetEvent(t->finish_event);
+        if (t->finish_event) SetEvent(t->finish_event);
 #else
         pthread_mutex_lock(&t->finish_mutex);
         t->finished = 1;
@@ -1552,9 +1592,6 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
  * back chain of its guest stack. "Where is every thread right now" is the
  * first question of any hang, and none of the per-primitive WAIT logs answer
  * it for a thread spinning in guest code or parked in an HLE wait. */
-#ifndef _WIN32
-#include <pthread.h>
-#include <unistd.h>
 static uint32_t td_rd32(uint32_t a)
 {
     extern uint8_t* vm_base;
@@ -1564,6 +1601,7 @@ static uint32_t td_rd32(uint32_t a)
 }
 /* One dump now ("why" goes into the header): the periodic thread below, and
  * PS3_HANG_DUMP=1's hang detectors (cellGcmSys's stuck ref). */
+const ppu_context* volatile g_ppu_main_ctx;      /* the main thread's own, which is not in the table (ppu_loader.cpp) */
 void ps3_thread_dump_now(const char* why)
 {
     {
@@ -1571,7 +1609,7 @@ void ps3_thread_dump_now(const char* why)
         for (int i = 0; i < PPU_THREAD_MAX; i++) {
             ppu_thread_info* t = &g_ppu_threads[i];
             if (t->state != PPU_THREAD_STATE_RUNNING && t->state != PPU_THREAD_STATE_DETACHED) continue;
-            const ppu_context* c = &t->ctx;
+            const ppu_context* c = i == 0 && g_ppu_main_ctx ? g_ppu_main_ctx : &t->ctx;
             fprintf(stderr, "[tdump] tid=%-3d %-28s lr=0x%08X sp=0x%08X prof=0x%08X chain:",
                     i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], prof_pc_of(i));
             uint32_t sp = (uint32_t)c->gpr[1];
@@ -1586,6 +1624,9 @@ void ps3_thread_dump_now(const char* why)
         fflush(stderr);
     }
 }
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
 static void* thread_dump_main(void* arg)
 {
     const unsigned sec = (unsigned)(uintptr_t)arg;
@@ -1626,8 +1667,6 @@ static void memdump_start(const char* spec)
         if (pthread_create(&th, NULL, memdump_main, r) == 0) pthread_detach(th); else free(r);
     }
 }
-#else
-void ps3_thread_dump_now(const char* why) { (void)why; }
 #endif
 
 void sys_ppu_thread_init(lv2_syscall_table* tbl)

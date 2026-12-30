@@ -97,81 +97,6 @@ static KInst* kinst_find(uint32_t ea)
  * (cellSpursModulePollStatus) rather than by the kernel between modules --
  * then nothing is committed except pending contention for a switch.
  * Returns {wid << 32 | pollStatus}. */
-/* (inF1, 2026-12-13) PPU-wait boost: the workload whose job list a PPU thread is waiting on right now
- * (wws_runner_inf1.c, the token test 0x41D028 said "not yet" within the last ~1 ms) goes first among the
- * ready workloads, above the game's priorities. The game gives its job workloads equal priorities and
- * the frame's critical list (inFamous 1: workload 6, and workload 1 at a lower priority) shared the SPUs
- * with three others, so the PPU waited on it. Which SPU takes which ready workload is not part of any
- * workload's result. PS3_PPU_WAIT_BOOST=0: off. */
-#include <intrin.h>
-volatile uint32_t g_spurs_wait_inst;               /* the instance EA of the waited list */
-volatile uint64_t g_spurs_wait_tsc[SPURS_MAX_WKL]; /* rdtsc of the last "not yet" per workload */
-static int s_wait_boost = -1;
-#define WAIT_BOOST_TSC 4000000ull                  /* ~1 ms */
-
-/* ---- PS3_SPURS_WIDTIME=1: per workload of one instance (default the main one, PS3_SPURS_WIDTIME_INST=<hex>), every
- * 10 s: entries (a selectWorkload that moved an SPU into it), time SPUs spent in it, entries shorter than 20 us
- * (found nothing), and the latency from the PPU's kick (cellSpursReadyCountStore) to the first SPU that entered. */
-volatile uint32_t g_spurs_kick_inst = 0x007CF100u;
-volatile int64_t g_spurs_kick_qpc[SPURS_MAX_WKL];
-static int s_wt = -1;
-static double s_wt_us;
-static struct { volatile int64_t n, in_qpc, empty, kicks, lat_qpc, lat_max, served; } s_wt_w[SPURS_MAX_WKL + 1];
-static int64_t s_wt_enter[8]; static uint32_t s_wt_cur[8];
-static volatile int64_t s_wt_t0;
-static inline int64_t wt_now(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
-static void wt_report(uint32_t ea, int64_t t)
-{
-    int64_t t0 = s_wt_t0;
-    if (!t0) { __sync_bool_compare_and_swap(&s_wt_t0, 0, t); return; }
-    if ((t - t0) * s_wt_us < 10e6 || !__sync_bool_compare_and_swap(&s_wt_t0, t0, t)) return;
-    const double sec = (t - t0) * s_wt_us / 1e6;
-    for (int i = 0; i <= SPURS_MAX_WKL; i++) {
-        const int64_t n = __atomic_exchange_n(&s_wt_w[i].n, 0, __ATOMIC_RELAXED);
-        const int64_t in = __atomic_exchange_n(&s_wt_w[i].in_qpc, 0, __ATOMIC_RELAXED);
-        const int64_t e = __atomic_exchange_n(&s_wt_w[i].empty, 0, __ATOMIC_RELAXED);
-        const int64_t k = __atomic_exchange_n(&s_wt_w[i].kicks, 0, __ATOMIC_RELAXED);
-        const int64_t l = __atomic_exchange_n(&s_wt_w[i].lat_qpc, 0, __ATOMIC_RELAXED);
-        const int64_t lm = __atomic_exchange_n(&s_wt_w[i].lat_max, 0, __ATOMIC_RELAXED);
-        if (!n) continue;
-        fprintf(stderr, "[spurs-wt] inst %08X %s %2d: %7lld entries/s, SPUs in it %6.1f ms/s (%.1f us each), empty %5.1f%%; "
-                "kick -> first SPU %.3f ms avg, %.3f max (%lld kicks)\n", ea, i == SPURS_MAX_WKL ? "idle/sys" : "wid", i,
-                (long long)(n / sec), in * s_wt_us / 1e3 / sec, in * s_wt_us / (double)n, 100.0 * e / n,
-                k ? l * s_wt_us / 1e3 / k : 0.0, lm * s_wt_us / 1e3, (long long)k);
-    }
-    fflush(stderr);
-}
-/* under the instance lock: SPU v leaves its workload (or the system service) for sel */
-static void wt_switch(KSpu* v, uint32_t sel)
-{
-    if (__builtin_expect(s_wt < 0, 0)) {
-        const char* e = getenv("PS3_SPURS_WIDTIME"); LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-        s_wt_us = 1e6 / (double)f.QuadPart; s_wt = e && *e == '1';
-        const char* ie = getenv("PS3_SPURS_WIDTIME_INST"); if (ie && *ie) g_spurs_kick_inst = (uint32_t)strtoul(ie, NULL, 16);
-    }
-    {   static volatile long once; if (s_wt && __atomic_add_fetch(&once, 1, __ATOMIC_RELAXED) <= 4)
-            fprintf(stderr, "[spurs-wt] switch: inst %08X spu %u -> %u (watching %08X)\n", v->in->ea, v->num, sel, g_spurs_kick_inst); }
-    if (!s_wt || v->in->ea != g_spurs_kick_inst || v->num >= 8) return;
-    const int64_t t = wt_now();
-    const uint32_t old = s_wt_cur[v->num] < SPURS_MAX_WKL ? s_wt_cur[v->num] : SPURS_MAX_WKL;
-    if (s_wt_enter[v->num]) {
-        const int64_t d = t - s_wt_enter[v->num];
-        s_wt_w[old].n++; s_wt_w[old].in_qpc += d;
-        if (d * s_wt_us < 20) s_wt_w[old].empty++;
-    }
-    s_wt_enter[v->num] = t; s_wt_cur[v->num] = sel;
-    if (sel < SPURS_MAX_WKL) {
-        const int64_t kq = g_spurs_kick_qpc[sel];
-        if (kq && kq > s_wt_w[sel].served) {
-            s_wt_w[sel].served = kq;
-            const int64_t l = t - kq;
-            s_wt_w[sel].kicks++; s_wt_w[sel].lat_qpc += l;
-            if (l > s_wt_w[sel].lat_max) s_wt_w[sel].lat_max = l;
-        }
-    }
-    wt_report(v->in->ea, t);
-}
-
 static uint64_t kselect(KSpu* v, int is_poll)
 {
     KInst* in = v->in;
@@ -179,6 +104,7 @@ static uint64_t kselect(KSpu* v, int is_poll)
     const uint8_t bit = (uint8_t)(1u << v->num);
     uint8_t cont[SPURS_MAX_WKL], pend[SPURS_MAX_WKL];
     uint32_t sel = SPURS_SYS_SERVICE_WID, status = 0;
+
     AcquireSRWLockExclusive(&in->lock);
     for (uint32_t i = 0; i < SPURS_MAX_WKL; i++) {
         cont[i] = (uint8_t)(S[SPURS_WKL_CURCONT + i] - v->loc_cont[i]);
@@ -199,12 +125,6 @@ static uint64_t kselect(KSpu* v, int is_poll)
         const uint32_t flag = be32(S + SPURS_WKL_FLAG + 0x0C);
         const uint8_t rcv = S[SPURS_WKL_FLAG_RCV];
         uint32_t max_weight = 0;
-        if (__builtin_expect(s_wait_boost < 0, 0)) {
-            const char* e = getenv("PS3_PPU_WAIT_BOOST");
-            s_wait_boost = !(e && e[0] == '0');
-        }
-        const int boost_inst = s_wait_boost && g_spurs_wait_inst == in->ea;
-        const uint64_t now_tsc = boost_inst ? __rdtsc() : 0;
         for (uint32_t i = 0; i < SPURS_MAX_WKL; i++) {
             const int runnable = (v->runnable1 & (0x8000u >> i)) != 0;
             const int wsig = (sig & (0x8000u >> i)) != 0;
@@ -224,7 +144,6 @@ static uint64_t kselect(KSpu* v, int is_poll)
             w |= (uint32_t)((8 - cont[i]) & 0x0F) << 2;
             w |= v->uid[i] == v->cur_uid ? 0x02u : 0;
             w |= 1;
-            if (boost_inst && (w & 0x8000u) && now_tsc - g_spurs_wait_tsc[i] < WAIT_BOOST_TSC) w |= 0x10000u;
             if (w > max_weight) {
                 max_weight = w;
                 sel = i;
@@ -245,7 +164,6 @@ static uint64_t kselect(KSpu* v, int is_poll)
     }
 
     if (!is_poll) {
-        wt_switch(v, sel);
         if (sel < SPURS_MAX_WKL) cont[sel]++;
         for (uint32_t i = 0; i < SPURS_MAX_WKL; i++) {
             S[SPURS_WKL_CURCONT + i] = cont[i];

@@ -13,7 +13,9 @@
  * Context-aware HLE: guest pointers (path, buffers, out params) are read/written
  * through vm_base in big-endian.
  */
+#include "../../include/ps3emu/pc_stats.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
+#include "../../include/ps3emu/ps3_problems.h"
 #ifndef _WIN32
 #include <atomic>
 #include <execinfo.h>
@@ -28,6 +30,8 @@
 #include <time.h>    /* trace timestamps */
 #include <string.h>
 #include <stdlib.h>
+#include "../../include/ps3emu/env_once.h"
+#include "../../include/ps3emu/host_write.h"
 #include <errno.h>
 #include <sys/stat.h>
 /* (cpu-compat, 2026-11-30) Windows is LLP64: long is 32-bit, so ftell/fseek and the plain stat()
@@ -83,6 +87,9 @@ extern "C" const char* ppu_vfs_root = ".";
 /* PS3_GAME_MODS_DIR: mods in the inFAMOUS Mod Manager's format, served as the
  * loose files the game falls back to (see the header). */
 #include "ppu_fs_mods.h"
+/* PS3_TEXT_LANG=arabic: the Arabic files, made from the player's own (see the header). */
+#include "ppu_fs_arabic.h"
+extern "C" { void (*g_ps3_frame_point)(void) = nullptr; }   /* (live mods) between two frames, on the main thread */
 
 /* CELL_FS return / mode / flag constants. */
 #define CELL_OK              0
@@ -194,12 +201,17 @@ static void host_path_mount(char* out, size_t cap, const char* guest)
     ps3_vfs_ps3game_fallback(out, cap);
 }
 
+static int host_mkdir_p(const char* path);
+#include "ppu_fs_install.h"   /* the game's HDD install without the 2.5 GB copy */
+extern "C" { extern void (*g_ps3_fs_install)(const char* guest, char* host, size_t cap); }   /* runtime/syscalls/sys_fs.c */
+
 /* The host file the guest gets: its translated path, then a language archive
  * swapped for the chosen language's (ppu_fs_lang.h; open and stat agree), or
  * a game mod's file (ppu_fs_mods.h). */
 static void host_path(char* out, size_t cap, const char* guest, bool mods_ok = false)
 {
     host_path_mount(out, cap, guest);
+    if (mods_ok) fsinst::redirect(guest, out, cap);
     lang_redirect_host(out, cap);
     /* a loose USRDIR file a mod changes -- for reads only (a read-only open, a
      * stat): a write, mkdir or opendir of that name must never reach the
@@ -217,12 +229,122 @@ static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */  
 static DIR*  g_dirs[FS_MAX];
 static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir stat) */
 
+/* PS3_FSCACHE: read-ahead and a RAM cache under cellFsRead (see the header). */
+#include "ppu_fs_cache.h"
+/* PS3_PRELOAD: the game's psarc archives mapped and brought into RAM from the start (see the header). */
+#include "ppu_fs_preload.h"
+
+/* (preload, shader harvest stage 2) The game's own shader file for the renderer: /all_shaders.xpps of the install1
+ * archive (cache/psarc/install1/infamous1.psarc_s; 1.2 MB, every vertex and fragment program the game draws with;
+ * the first inFAMOUS names it /all_shaders.xpp, in the archive of the same name),
+ * read from the player's own game files with the mod manager's PSARC reader (TOC + zlib blocks, ppu_fs_mods.h) and
+ * handed over inflated. The archive folder is learnt from the game's own opens (the first read-only open of a file
+ * under .../cache/psarc/), so nothing here knows where the game is installed.
+ * A copy whose archives a mod tool has unpacked (the Ability Manager's "Unlocker": infamous1.psarc_s moved away, its
+ * files loose under USRDIR) has it as USRDIR/all_shaders.xpps: the game reads that one, and so does this.
+ * ps3_fs_game_shaders: 1 = *out (malloc'd, the caller frees it) and *size; 0 = the game has not opened an archive
+ * yet (ask again); -1 = neither an archive nor the folder has the file. Any thread. */
+static std::mutex  g_shd_mu;
+static std::string g_shd_root[4];
+static int         g_shd_nroot = 0;
+static const char* const k_shd_name[2] = { "all_shaders.xpps", "all_shaders.xpp" };   /* inFAMOUS 2's; the first game's */
+static void shd_note_open(const char* hpath)
+{
+    std::string hp(hpath);
+    for (char& c : hp) if (c == '\\') c = '/';
+    std::string low = hp;
+    for (char& c : low) c = (char)tolower((unsigned char)c);
+    const size_t at = low.find("/cache/psarc/");
+    if (at == std::string::npos) return;
+    const std::string root = hp.substr(0, at + 12);
+    std::lock_guard<std::mutex> lk(g_shd_mu);
+    for (int i = 0; i < g_shd_nroot; i++) if (g_shd_root[i] == root) return;
+    if (g_shd_nroot < 4) g_shd_root[g_shd_nroot++] = root;
+}
+/* (shader-once) --prepare-shaders runs without the game, so nothing opens an archive: the folders are found from the two
+ * the launcher names, PS3_HDD0_ROOT (the HDD install's archives) and PS3_VFS_ROOT (the disc's). Returns how many. */
+extern "C" int ps3_fs_game_shaders_at(const char* hdd0, const char* disc)
+{
+    std::vector<std::string> at;
+    std::error_code ec;
+    if (hdd0 && *hdd0)
+        for (auto it = std::filesystem::directory_iterator(std::string(hdd0) + "/game", ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const std::string d = fpl::narrow(it->path());
+            if (!d.empty()) at.push_back(d + "/USRDIR/cache/psarc");
+        }
+    if (disc && *disc) at.push_back(std::string(disc) + "/PS3_GAME/USRDIR/cache/psarc");
+    int n = 0;
+    for (const std::string& d : at) {
+        std::error_code e2;
+        if (!std::filesystem::is_directory(d, e2)) continue;
+        shd_note_open((d + "/").c_str());
+        n++;
+    }
+    return n;
+}
+extern "C" int ps3_fs_game_shaders(uint8_t** out, uint32_t* size)
+{
+    std::string roots[4];
+    int n = 0;
+    { std::lock_guard<std::mutex> lk(g_shd_mu); n = g_shd_nroot; for (int i = 0; i < n; i++) roots[i] = g_shd_root[i]; }
+    if (!out || !size) return -1;
+    *out = nullptr; *size = 0;
+    if (!n) return 0;
+    std::vector<std::filesystem::path> files;   /* install1's archives first, then every other one */
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n; i++) {
+            std::error_code ec;
+            for (auto it = std::filesystem::directory_iterator(roots[i], ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                std::string nm = fpl::narrow(it->path().filename());
+                for (char& c : nm) c = (char)tolower((unsigned char)c);
+                if (it->is_directory(ec)) {
+                    if ((nm == "install1") != (pass == 0)) continue;
+                    std::error_code ec2;
+                    for (auto jt = std::filesystem::directory_iterator(it->path(), ec2); !ec2 && jt != std::filesystem::directory_iterator(); jt.increment(ec2))
+                        if (jt->is_regular_file(ec2)) files.push_back(jt->path());
+                } else if (pass == 1 && it->is_regular_file(ec) && nm.find("_text.psarc") == std::string::npos) files.push_back(it->path());
+            }
+        }
+    for (const auto& p : files) {
+        std::string nm = fpl::narrow(p.filename());
+        for (char& c : nm) c = (char)tolower((unsigned char)c);
+        if (nm.find(".psarc") == std::string::npos) continue;
+        gmods::Psarc a;
+        const std::string np = fpl::narrow(p);
+        if (np.empty() || !a.open(np)) continue;
+        int e = a.find(k_shd_name[0]);
+        if (e < 0) e = a.find(k_shd_name[1]);
+        gmods::Bytes b;
+        if (e < 0 || !a.entry((uint32_t)e, b) || b.size() < 48 || b.size() > (64u << 20)) continue;
+        uint8_t* m = (uint8_t*)malloc(b.size());
+        if (!m) return -1;
+        memcpy(m, b.data(), b.size());
+        *out = m; *size = (uint32_t)b.size();
+        return 1;
+    }
+    for (int i = 0; i < n * 2; i++) {           /* unpacked: <USRDIR>/cache/psarc -> <USRDIR>/all_shaders.xpps (or .xpp) */
+        FILE* f = fopen((roots[i / 2] + "/../../" + k_shd_name[i & 1]).c_str(), "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        const long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        uint8_t* m = sz >= 48 && sz <= (64l << 20) ? (uint8_t*)malloc((size_t)sz) : nullptr;
+        const bool ok = m && fread(m, 1, (size_t)sz, f) == (size_t)sz;
+        fclose(f);
+        if (!ok) { free(m); continue; }
+        *out = m; *size = (uint32_t)sz;
+        return 1;
+    }
+    return -1;
+}
+
 /* PS3RECOMP_LIMITS: open descriptors (the highest one in use) and a full table. */
 static ps3_lim s_lim_fds = PS3_LIM_INIT("fs_fds", FS_MAX - 3);
 static int fd_alloc_file(FILE* f)
 {
     for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) {
-        g_files[i] = f; if (i - 2 > s_lim_fds.peak) ps3_lim_set(&s_lim_fds, i - 2); return i; }
+        g_files[i] = f; fsc::on_close(i); fpl::on_close(i);   /* unbound until cellFsOpen binds it */
+        if (i - 2 > s_lim_fds.peak) ps3_lim_set(&s_lim_fds, i - 2); return i; }
     ps3_lim_full(&s_lim_fds, "cellFsOpen: no descriptor -> EIO");
     return -1;
 }
@@ -234,6 +356,7 @@ static int fd_alloc_dir(DIR* d)
     return -1;
 }
 
+/* ---- handlers ---- */
 /* PS3_FS_HIDE=<name>[;<name>...]: guest paths that end with one of the names open / stat as missing
  * (case-insensitive). For a title that copes with a missing file: inFamous 1 skips its boot movie
  * (splash_europe.bik) and goes on to the title screen. Empty / unset = nothing hidden. */
@@ -243,6 +366,8 @@ static int fs_hidden(const char* gpath)
     static int init = 0;
     if (!init) {
         const char* e = getenv("PS3_FS_HIDE");
+        const char* s = getenv("PS3_SKIP_INTRO");   /* the menu's and the launcher's "Skip the opening logos" */
+        if (!e && s && *s == '1') e = "splash_europe.bik;splash_america.bik;splash_asia.bik";
         snprintf(list, sizeof list, "%s", e ? e : "");
         init = 1;
     }
@@ -259,7 +384,7 @@ static int fs_hidden(const char* gpath)
     return 0;
 }
 
-/* ---- handlers ---- */
+static void archive_note_open(const char* hpath);      /* below: inf1_archive.h */
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -300,13 +425,16 @@ static void cellFsOpen(ppu_context* ctx)
             return;
         }
     }
-    if (fs_hidden(gpath)) {   /* PS3_FS_HIDE: the game sees the file as missing (e.g. a boot movie) */
-        fprintf(stderr, "[fs] open '%s' -> hidden (PS3_FS_HIDE)\n", gpath);
+    if (fs_hidden(gpath)) {   /* the game sees the file as missing (the opening film) */
+        fprintf(stderr, "[fs] open '%s' -> hidden\n", gpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     int hfd = open(hpath, oflags | O_BINARY, 0666);
     if (hfd < 0) {
+        const int why = errno;
         fprintf(stderr, "[fs] open FAIL '%s' -> '%s' (flags=0x%X)\n", gpath, hpath, flags);
+        /* (the game asks for files that are on no disc, too: one that is not there is no problem) */
+        if (why != ENOENT) ps3_problem("game file", "%s is there and cannot be opened (error %d)", ps3_problem_file(gpath), why);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     const char* fmode = (acc == CELL_FS_O_RDWR)
@@ -322,6 +450,13 @@ static void cellFsOpen(ppu_context* ctx)
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+    if (acc == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND)))
+    {
+        fsc::on_open(fd, hpath);   /* a read-only file of 1 MB+: read through the cache */
+        fpl::on_open(fd, hpath);   /* (preload) an archive held in RAM: its reads are a copy */
+        archive_note_open(hpath);
+        shd_note_open(hpath);      /* (preload) where the archives are: the shader harvest reads all_shaders.xpps */
+    }
     g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
     lang_on_open(fd, hpath);   /* a language's archive TOC / movie tracks to patch on read */
     inf2_movie_note_open(fd, gpath, hpath);   /* a cutscene movie: skippable while open (libs/game/inf2_movie_skip.c) */
@@ -332,7 +467,7 @@ static void cellFsOpen(ppu_context* ctx)
      * that is not running. */
     if (fd >= 0 && fd < FS_MAX) { strncpy(g_fd_path[fd], gpath, sizeof g_fd_path[fd]-1); g_fd_path[fd][sizeof g_fd_path[fd]-1]=0; }
     { char who[64] = "?";
-      if (getenv("FS_CALLER")) { ppu_guest_caller(who, sizeof who);
+      if (PS3_ENV_SET("FS_CALLER")) { ppu_guest_caller(who, sizeof who);
           fprintf(stderr, "[fs] open '%s' -> fd %d  (opened by %s)\n", gpath, fd, who);
           /* FS_STACK=<substr>: every open funnels through one guest wrapper, so
            * one caller level says nothing about WHICH subsystem wanted the file.
@@ -341,13 +476,16 @@ static void cellFsOpen(ppu_context* ctx)
             if (want && *want && strstr(gpath, want)) ydkj_host_bt("fs-open");
           } }
       else fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); }
-    if (getenv("PS3_FSLOG_BT") && strstr(gpath, ".usm")) {
+    if (PS3_ENV_SET("PS3_FSLOG_BT") && strstr(gpath, ".usm")) {
         /* Resolve to GUEST functions (raw host RVAs are useless here): this tells us
          * which criMv/criFs function opened the movie, so the reader-attach path
          * (stream+0x10, never wired => movie opened but never read) can be found. */
         fprintf(stderr,"[USMBT] open '%s' -> fd %d\n", gpath, fd); fflush(stderr);
         ydkj_host_bt("usm-open");
     }
+    {   static uint64_t* n;                        /* pc_stats.h */
+        if (!n) n = pc_stat_slot("Loading", "files opened", "files the game opened", PC_STAT_COUNT);
+        pc_stat_add(n, 1); }
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -384,7 +522,9 @@ static void cellFsSdataOpen(ppu_context* ctx)
 
     int hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
     if (hfd < 0) {
+        const int why = errno;
         fprintf(stderr, "[fs] SdataOpen FAIL '%s' -> '%s'\n", gpath, hpath);
+        if (why != ENOENT) ps3_problem("game file", "%s is there and cannot be opened (error %d)", ps3_problem_file(gpath), why);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     FILE* f = fdopen(hfd, "rb");
@@ -409,6 +549,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
         if (!dec) {
             fprintf(stderr, "[fs] SdataOpen '%s' NPD decrypt FAILED (unsupported "
                     "EDAT/needs license); returning success without a handle\n", gpath);
+            ps3_problem("game file", "%s cannot be decrypted", ps3_problem_file(gpath));
             ctx->gpr[3] = CELL_OK; return;   /* don't feed the title ciphertext */
         }
         char dmagic[4] = {0};
@@ -441,11 +582,13 @@ static void cellFsSdataOpen(ppu_context* ctx)
 static void cellFsClose(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
-    if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+    if (PS3_ENV_SET("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
-        if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
+        if (g_fd_usm[fd] && PS3_ENV_SET("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
         fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0;
+        fsc::on_close(fd);
+        fpl::on_close(fd);
         lang_on_close(fd);
         inf2_movie_note_close(fd);
     }
@@ -476,6 +619,58 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
     p[len - 1] = p[len - 1];
 }
 
+extern "C" { extern void (*volatile g_ps3_io_note)(int read_done); }   /* runtime/syscalls/sys_timer.c */
+/* pc_stats.h: the game's reads */
+static void pc_stats_read(uint64_t bytes)
+{
+    static uint64_t *reads, *total;
+    if (!total) {
+        reads = pc_stat_slot("Loading", "file reads", "times the game read from a file", PC_STAT_COUNT);
+        total = pc_stat_slot("Loading", "bytes read", "bytes the game read from files", PC_STAT_COUNT);
+    }
+    pc_stat_add(reads, 1); pc_stat_add(total, bytes);
+}
+/* inf1_archive.h: the archives the game has open, and the PC's own reads of them */
+static std::mutex s_ar_mu;
+static std::vector<std::string> s_ar_paths;
+static void archive_note_open(const char* hpath)
+{
+    std::string low(hpath);
+    for (char& c : low) c = (char)tolower((unsigned char)c);
+    if (low.find(".psarc") == std::string::npos) return;
+    std::lock_guard<std::mutex> lk(s_ar_mu);
+    for (const std::string& p : s_ar_paths) if (p == hpath) return;
+    s_ar_paths.push_back(hpath);
+}
+extern "C" int ps3_fs_archive_path(int i, char* out, int size)
+{
+    std::lock_guard<std::mutex> lk(s_ar_mu);
+    if (i < 0 || (size_t)i >= s_ar_paths.size() || (size_t)size <= s_ar_paths[(size_t)i].size()) return 0;
+    memcpy(out, s_ar_paths[(size_t)i].c_str(), s_ar_paths[(size_t)i].size() + 1);
+    return 1;
+}
+extern "C" void ps3_fs_host_write(uint32_t ea, uint32_t bytes, int end)
+{
+    void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
+    if (io_hook) io_hook(ea, bytes, end);
+    if (end) return;
+    fs_prefault(ea, bytes);
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(2); }
+}
+extern "C" void ps3_fs_host_done(uint64_t bytes)
+{
+    pc_stats_read(bytes);
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(1); }
+}
+
+/* a read that came back short because it failed, not because the file ends there */
+static void fs_note_short(int fd, uint64_t at, uint64_t wanted, size_t got)
+{
+    if (got < wanted && ferror(g_files[fd]))
+        ps3_problem("game file", "%s: %llu of %llu bytes read at %llu", ps3_problem_file(g_fd_path[fd]), (unsigned long long)got,
+                    (unsigned long long)wanted, (unsigned long long)at);
+}
+
 static void cellFsRead(ppu_context* ctx)
 {
     int fd          = (int)(uint32_t)ctx->gpr[3];
@@ -489,9 +684,19 @@ static void cellFsRead(ppu_context* ctx)
     void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 0);
     fs_prefault(buf, nbytes);
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(2); }   /* (native/all) PS3_IO_WAIT: a read begins */
     const unsigned long long gfs_t0 = ps3_gfs_now();
-    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    /* PS3_FSCACHE: a bound file's bytes come from the RAM cache (same bytes; the FILE* is moved past them) */
+    /* PS3_PRELOAD first: an archive's bytes already in RAM are a copy, never a wait on the disk */
+    int64_t fsc_n = fpl::serve(fd, fpos_before, vm_base + buf, nbytes);
+    if (fsc_n < 0) fsc_n = fsc::serve(fd, fpos_before, vm_base + buf, nbytes);
+    size_t n;
+    if (fsc_n >= 0) { n = (size_t)fsc_n; FS_FSEEK64(g_files[fd], fpos_before + fsc_n, SEEK_SET); }
+    else { n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+           fs_note_short(fd, (uint64_t)fpos_before, nbytes, n); }
     ps3_gfs_note(n, gfs_t0);
+    pc_stats_read(n);
+    fsc::note((int64_t)((ps3_gfs_now() - gfs_t0) / 1000ull), fd, fpos_before, n, (uint64_t)ctx->thread_id);
     if (io_hook) io_hook(buf, (uint32_t)nbytes, 1);
     if (fpos_before >= 0) lang_apply(fd, (uint64_t)fpos_before, vm_base + buf, n);
     gmods::live_note_read(n);   /* a load: live mods look again (ppu_fs_mods.h) */
@@ -509,18 +714,21 @@ static void cellFsRead(ppu_context* ctx)
           if (!once++) fprintf(stderr, "[fs] PS3_FSLOG_EOF: fd=%d truncated at %ld bytes\n", fd, (long)elim);
           n = 0;
       } }
-    if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%lld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3], (long long)fpos_before, (uint32_t)ctx->lr);
+    if (g_fd_usm[fd] && PS3_ENV_SET("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%lld lr=0x%08X\n", fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3], (long long)fpos_before, (uint32_t)ctx->lr);
     /* PS3_FSLOG_READS=<fd>: log every read on one descriptor. PS3_FSLOG caps at 20
      * lines and they are all spent before a movie ever opens, so it cannot
      * answer "is the streamer reading the .avi". */
     { static std::atomic<int> wfd = -2;
       if (wfd == -2) { const char* e = getenv("PS3_FSLOG_READS"); wfd = e ? atoi(e) : -1; }
       if (wfd >= 0 && fd == wfd)
-          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%lld\n",
-                  fd, (unsigned long long)nbytes, n, (long long)fpos_before); }
-    if (getenv("PS3_FSLOG")) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,(long long)fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
+      {   static std::atomic<unsigned long long> last;       /* gap: from the end of the last one to the begin of this one */
+          const unsigned long long was = last.exchange(ps3_gfs_now());
+          fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%lld at %.3f ms, took %.0f us, gap %.0f us, thread %llu\n",
+                  fd, (unsigned long long)nbytes, n, (long long)fpos_before, (double)gfs_t0 / 1e6, (double)(ps3_gfs_now() - gfs_t0) / 1e3,
+                  was && gfs_t0 > was ? (double)(gfs_t0 - was) / 1e3 : 0.0, (unsigned long long)ctx->thread_id); } }
+    if (PS3_ENV_SET("PS3_FSLOG")) { static int _fd=0; if(PS3_LOG_FIRST(_fd, 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,(long long)fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
 #ifdef _WIN32
-    if (getenv("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(PS3_LOG_FIRST(_b, 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
+    if (PS3_ENV_SET("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(PS3_LOG_FIRST(_b, 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
 #endif
     /* Per-fd totals, not just the first 50 lines. The flat cap made "this file is
      * opened and never read" unfalsifiable: reads on a later-opened fd fall off
@@ -532,14 +740,14 @@ static void cellFsRead(ppu_context* ctx)
       tot+=n;
       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
       int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
-      if(PS3_LOG_FIRST(_n, 50) || first_for_fd || getenv("FS_READ_ALL"))
+      if(PS3_LOG_FIRST(_n, 50) || first_for_fd || PS3_ENV_SET("FS_READ_ALL"))
         { struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);   /* t= lines up with [lwc]/[ww] */
         fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu) tid=%llu t=%.3f%s\n",
                 fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
                 (unsigned long long)tot, (unsigned long long)ctx->thread_id,
                 (double)_ts.tv_sec + _ts.tv_nsec / 1e9,
                 first_for_fd?"  <= FIRST READ ON THIS FD":""); }
-      if (getenv("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
+      if (PS3_ENV_SET("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
           fprintf(stderr, "        from %s\n", g_fd_path[fd]);
 #ifndef _WIN32
       /* FS_READ_HOSTBT=<path substring>: host backtrace for reads of matching
@@ -556,7 +764,7 @@ static void cellFsRead(ppu_context* ctx)
       if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);
           for (int i=0;i<64;i++) if (cnt_fd[i]) fprintf(stderr," fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
           fprintf(stderr,"\n"); } }
-    if (getenv("PS3_FSLOG_TOC") && nbytes >= 50000) {  /* data.toc read -> who parses it? */
+    if (PS3_ENV_SET("PS3_FSLOG_TOC") && nbytes >= 50000) {  /* data.toc read -> who parses it? */
         fprintf(stderr, "[TOC] data.toc read into buf=0x%08X n=%zu; lr=0x%08llX; guest-stack RAs:\n", buf, n, (unsigned long long)ctx->lr);
         uint32_t sp = (uint32_t)ctx->gpr[1];
         for (uint32_t i = 0; i < 128 && sp + i*4 + 4 <= ppu_vm_size; i++) {
@@ -565,6 +773,7 @@ static void cellFsRead(ppu_context* ctx)
         }
     }
     if (nread_ptr) vm_write64(nread_ptr, n);
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(1); }   /* (native/main) PS3_IO_WAIT: a read done */
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -576,10 +785,12 @@ static void cellFsWrite(ppu_context* ctx)
     uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
-    size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
+    const size_t n = host_write(g_files[fd], vm_base + buf, (size_t)nbytes);
+    if (n != (size_t)nbytes)
+        ps3_problem("disk", "%s: %llu of %llu bytes written", ps3_problem_file(g_fd_path[fd]), (unsigned long long)n, (unsigned long long)nbytes);
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
-    if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
+    if (PS3_ENV_SET("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
         char tmp[256]; uint32_t nn = (uint32_t)(nbytes < 255 ? nbytes : 255);
         memcpy(tmp, vm_base + buf, nn); tmp[nn] = 0;
         if (strstr(tmp,"config") || strstr(tmp,"Config") || strstr(tmp,"Mystery") ||
@@ -599,7 +810,7 @@ static void cellFsWrite(ppu_context* ctx)
         }
     }
     if (nwr_ptr) vm_write64(nwr_ptr, n);
-    ctx->gpr[3] = CELL_OK;
+    ctx->gpr[3] = n == (size_t)nbytes ? CELL_OK : (uint64_t)(int64_t)(int32_t)HOST_WRITE_ENOSPC;
 }
 
 /* cellFsFGetBlockSize(int fd, u64* sector_size, u64* block_size)
@@ -655,7 +866,7 @@ static void cellFsLseek(ppu_context* ctx)
     uint32_t wh   = (uint32_t)ctx->gpr[5];
     uint32_t pos_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+    if (PS3_ENV_SET("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u tid=%llu  (by %s)\n", fd, (long long)off, wh,
                 (unsigned long long)ctx->thread_id, w); }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
@@ -697,14 +908,14 @@ static void cellFsStat(ppu_context* ctx)
     host_path(hpath, sizeof hpath, gpath, true);   /* the size of what a read-only open gets */
     fs_stat_t st;
     if (fs_hidden(gpath) || FS_STAT(hpath, &st) != 0) {
-        if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+        if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
-    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st.st_size);
+    if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st.st_size);
     uint32_t mode = (st.st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
                                            : (CELL_FS_S_IFREG | 0x1B6);
     if (sb) write_stat(sb, mode, (uint64_t)st.st_size, &st);
-    if (getenv("PS3_FSLOG") && strstr(gpath,".toc")) fprintf(stderr,"[FSDBG] cellFsStat('%s') -> size=0x%llX\n",gpath,(unsigned long long)st.st_size);
+    if (PS3_ENV_SET("PS3_FSLOG") && strstr(gpath,".toc")) fprintf(stderr,"[FSDBG] cellFsStat('%s') -> size=0x%llX\n",gpath,(unsigned long long)st.st_size);
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -713,7 +924,7 @@ static void cellFsFstat(ppu_context* ctx)
     int fd      = (int)(uint32_t)ctx->gpr[3];
     uint32_t sb = (uint32_t)ctx->gpr[4];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+    if (PS3_ENV_SET("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
     int64_t cur = FS_FTELL64(g_files[fd]);
     FS_FSEEK64(g_files[fd], 0, SEEK_END);
@@ -724,8 +935,8 @@ static void cellFsFstat(ppu_context* ctx)
      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven
      * by the size it just asked for, capping it makes the title take the read
      * path. Answers whether the split is size-based -- nothing more. */
-    { const char* cap = getenv("FS_FSTAT_CAP");
-      const char* only = getenv("FS_FSTAT_CAP_PATH");
+    { const char* cap = PS3_ENV_SET("FS_FSTAT_CAP") ? getenv("FS_FSTAT_CAP") : 0;
+      const char* only = cap ? getenv("FS_FSTAT_CAP_PATH") : 0;
       if (cap && only && *only && !(g_fd_path[fd][0] && strstr(g_fd_path[fd], only))) cap = 0;
       if (cap) { long c = strtol(cap, 0, 0);
           if (c > 0 && sz > c) {
@@ -733,7 +944,7 @@ static void cellFsFstat(ppu_context* ctx)
               sz = c; } } }
     fs_stat_t hst; const int have_st = FS_FSTAT(fileno(g_files[fd]), &hst) == 0;
     if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, (uint64_t)sz, have_st ? &hst : nullptr);
-    if (getenv("PS3_FSLOG")) { static int _n=0; if(PS3_LOG_FIRST(_n, 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)sz); }
+    if (PS3_ENV_SET("PS3_FSLOG")) { static int _n=0; if(PS3_LOG_FIRST(_n, 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)sz); }
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -743,8 +954,9 @@ static void cellFsOpendir(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
+    fsinst::from_store(gpath, hpath, sizeof hpath);
     DIR* d = opendir(hpath);
-    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
+    if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
     if (!d) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
     int fd = fd_alloc_dir(d);
     if (fd < 0) { closedir(d); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
@@ -869,7 +1081,7 @@ static void cellFsMkdir(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     host_path(hpath, sizeof hpath, gpath);
     int r = host_mkdir_p(hpath);
-    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] mkdir '%s' -> '%s' (%s)\n", gpath, hpath, r == 0 ? "OK" : "FAIL");
+    if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] mkdir '%s' -> '%s' (%s)\n", gpath, hpath, r == 0 ? "OK" : "FAIL");
     ctx->gpr[3] = CELL_OK;   /* existing dir is benign for boot */
 }
 static void cellFsRmdir(ppu_context* ctx)  { ctx->gpr[3] = CELL_OK; }
@@ -889,14 +1101,14 @@ static void cellFsRename(ppu_context* ctx)
     host_path(hto, sizeof hto, gto);
     fs_stat_t st;
     if (FS_STAT(hfrom, &st) != 0) {
-        if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] rename '%s' -> '%s': no such file\n", gfrom, gto);
+        if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] rename '%s' -> '%s': no such file\n", gfrom, gto);
         ctx->gpr[3] = 0x80010006u;   /* CELL_ENOENT */
         return;
     }
     fs_stat_t sto;
     if (!(st.st_mode & S_IFDIR) && FS_STAT(hto, &sto) == 0 && !(sto.st_mode & S_IFDIR)) remove(hto);
     int r = rename(hfrom, hto);
-    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] rename '%s' -> '%s' (%s)\n", gfrom, gto, r == 0 ? "OK" : "FAIL");
+    if (PS3_ENV_SET("PS3_FSLOG")) fprintf(stderr, "[fs] rename '%s' -> '%s' (%s)\n", gfrom, gto, r == 0 ? "OK" : "FAIL");
     ctx->gpr[3] = r == 0 ? CELL_OK : 0x8001002Bu;   /* CELL_EIO */
 }
 static void cellFsFsync(ppu_context* ctx)
@@ -974,15 +1186,19 @@ static void cellFsAioRead(ppu_context* ctx)
         /* AIO reads are absolute -- they do not disturb the fd's own file
          * position, and the guest interleaves them freely across threads. */
         const unsigned long long gfs_t0 = ps3_gfs_now();
-        if (HOST_FSEEK64(g_files[fd], offset) == 0)
-            n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+        const int64_t pl = fpl::serve(fd, (int64_t)offset, vm_base + buf, size);   /* (preload) in RAM: a copy */
+        if (pl >= 0) n = (size_t)pl;
+        else if (HOST_FSEEK64(g_files[fd], offset) == 0)
+        {   n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+            fs_note_short(fd, offset, size, n); }
         ps3_gfs_note(n, gfs_t0);
+        pc_stats_read(n);
         if (io_hook) io_hook(buf, (uint32_t)size, 1);
         lang_apply(fd, offset, vm_base + buf, n);
         gmods::live_note_read(n);
         err = CELL_OK;
     }
-    if (getenv("PS3_FSLOG"))
+    if (PS3_ENV_SET("PS3_FSLOG"))
         fprintf(stderr, "[fs] aio read id=%d fd=%d off=%llu size=%llu -> %zu\n",
                 id, fd, (unsigned long long)offset, (unsigned long long)size, n);
 
@@ -991,8 +1207,12 @@ static void cellFsAioRead(ppu_context* ctx)
                                  (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
 }
 
+/* the title ID of the copy that runs: one from the PlayStation Store finds its own folder of the hard disk in the copy (ppu_fs_install.h) */
+extern "C" void ppu_fs_store_copy(const char* title_id) { fsinst::store_copy(title_id); }
+
 extern "C" void ppu_fs_register(void)
 {
+    g_ps3_fs_install = fsinst::redirect;
     ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
     /* Register by the literal import NID: LBP imports 0xB1840B53 for
      * cellFsSdataOpen, which ps3_compute_nid("cellFsSdataOpen") does NOT match

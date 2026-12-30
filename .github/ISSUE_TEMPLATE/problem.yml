@@ -1,0 +1,88 @@
+name: Problem with the port
+description: The game or Setup stops, looks wrong, sounds wrong or is slow
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pode escrever em português ou inglês. Feche o jogo e coloque a pasta `user\logs` (ao lado de `inFamous 1.exe`) em um zip. Tudo aqui é público, e os registros podem mostrar nomes de pastas do seu PC. Não envie arquivos do jogo nem chaves.
+        Close the game and zip the folder `user\logs`. Everybody can read it, and the logs can show folder names of your PC. No game files, no keys.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, what came instead? Where in the game (mission, place)?
+    validations:
+      required: true
+  - type: dropdown
+    id: again
+    attributes:
+      label: Does it happen again?
+      options:
+        - Every time
+        - Sometimes
+        - Once so far
+        - I have not tried
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The log
+      description: Arraste o zip de user\logs para este campo. / Drag the zip of user\logs into this field.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of the port
+      description: Beta 1, Beta 2... (aparece no launcher / shown in the launcher)
+      placeholder: "Beta 2"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows or Linux version
+      placeholder: Windows 11 25H2
+    validations:
+      required: true
+  - type: input
+    id: processor
+    attributes:
+      label: Processor
+      placeholder: Intel Core i5-13600K
+    validations:
+      required: true
+  - type: input
+    id: card
+    attributes:
+      label: Graphics card and driver
+      placeholder: NVIDIA RTX 2070 SUPER, driver 610.88
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Screen and refresh rate
+      placeholder: 2560x1440, 144 Hz
+    validations:
+      required: true
+  - type: dropdown
+    id: upscaler
+    attributes:
+      label: Upscaler (F2 > Quality)
+      options:
+        - I did not change it
+        - None
+        - FSR 1
+        - FSR 2
+        - FSR 3.1
+        - DLSS or DLAA
+        - I do not know
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Pictures, a video, settings you changed. If it is about one place, the save (its folder, as a zip).

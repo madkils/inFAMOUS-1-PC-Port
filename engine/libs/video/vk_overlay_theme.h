@@ -5,8 +5,9 @@
  *   Hero      (default)  electric blue -- Cole's lightning
  *   Infamous             ember red / orange
  * PS3_OVERLAY_THEME=hero|infamous (the menu's Display page sets it; saved with
- * the other settings). No game assets: the bold face is Windows' own Segoe UI
- * Bold, loaded at run time (DejaVu Sans Bold elsewhere), else the regular font.
+ * the other settings). No game assets: the bold face is the port's Noto Sans
+ * Bold (assets/fonts), else the PC's own (Segoe UI Bold, DejaVu Sans Bold), else
+ * the regular font.
  * Render thread only (the overlay's ImGui frame).
  */
 #ifndef PS3RECOMP_VK_OVERLAY_THEME_H
@@ -32,6 +33,8 @@ int     vk_ov_theme_parse(const char* v);      /* "infamous" / "red" / "1" -> 1,
 void    vk_ov_theme_style(ImGuiStyle& st);     /* colours + sizes (unscaled: 720 lines) over StyleColorsDark */
 void    vk_ov_theme_set_bold(ImFont* f);
 ImFont* vk_ov_theme_bold(void);                /* NULL = the regular font */
+void    vk_ov_theme_set_plain(ImFont* f);
+ImFont* vk_ov_theme_plain(void);               /* the regular font with its own digits, for running text; NULL = the regular font */
 
 /* A bold heading in the accent colour with a rule that fades out to the right. */
 void vk_ov_heading(const char* text);

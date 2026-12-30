@@ -12,8 +12,10 @@
  * DLSS_Programming_Guide_Release.pdf (SDK 310.9.16) sections 2.3.1, 3.4, 5.2-5.4. */
 #define VK_NO_PROTOTYPES
 #include "vk_dlss.h"
+#include "vk_dlss_lines.h"
 extern "C" int vk_postfx_upscaler(void);   /* vk_postfx.c */
 extern "C" int vk_postfx_upscaler_setting(void);
+extern "C" int vk_postfx_camera(void);
 
 #if defined(PS3RECOMP_DLSS)
 #include <stdio.h>
@@ -44,7 +46,7 @@ static const char kProjectId[] = "6e1f2c8a-3b9d-4e57-a1c4-2f8d9b7e0c35";
  * and said only "not available". Now: rebuild_win.py copies it beside the exe; NGX is also told the exe's folder
  * and the SDK's lib folder (PS3RECOMP_DLSS_DLL_DIR, CMake); the log says where the DLL is (or that it is missing)
  * and NGX's own result codes (FeatureInitResult, GetFeatureRequirements). NGX's own log lines come out as
- * "[dlss] ngx: ..." while it starts (PS3RECOMP_DLSS_LOG=0 off, 2 verbose). */
+ * "[dlss] ngx: ..." while it starts, each once and then how often it came (PS3RECOMP_DLSS_LOG=0 off, 2 verbose). */
 #ifdef _WIN32
 #define DLSS_DLL_NAME L"nvngx_dlss.dll"
 #else
@@ -55,6 +57,8 @@ static wchar_t s_sdk_dir[1024];
 static const wchar_t* s_paths[2];
 static NVSDK_NGX_FeatureCommonInfo s_common;
 static volatile int s_ngx_log_left;
+static dlss_lines s_ngx_lines;             /* what it said already: each line once in the log */
+static volatile int s_ngx_log_probes;   /* (#171) NGX's per-feature model-cache probes left out of the log */
 
 static const char* ngx_result_name(NVSDK_NGX_Result r)
 {
@@ -87,9 +91,30 @@ static void NVSDK_CONV dlss_ngx_log(const char* msg, NVSDK_NGX_Logging_Level lvl
     (void)lvl; (void)src;
     if (!msg || s_ngx_log_left <= 0) return;
     if (lvl < NVSDK_NGX_LOGGING_LEVEL_VERBOSE && strstr(msg, "[NGXLoadConfig")) return;   /* ~40 lines of other apps' ids */
+    /* (#171) at its init NGX looks, for EVERY feature it knows (dlss, dldenoiser, dlinpainting, dlisr, dlssg, ...), for
+     * a model update NVIDIA made for this application id ("Feature X failed to load (cmsid N) from cache"), and says
+     * whether the feature is denied for it ("IsFeatureDenied ... denial value 0"). A custom project id never has such
+     * updates, so every one of those "failed" lines is normal and says nothing about DLSS; NGX then uses the DLSS
+     * DLL beside the exe or the driver's own copy (the "snippet" lines). Left out unless PS3RECOMP_DLSS_LOG=2; one
+     * line says how many. Whether DLSS works is the "NGX result" / "NGX ready" lines. */
+    if (lvl < NVSDK_NGX_LOGGING_LEVEL_VERBOSE &&
+        ((strstr(msg, "failed to load") && strstr(msg, "from cache")) || strstr(msg, "IsFeatureDenied"))) {
+        s_ngx_log_probes++;
+        return;
+    }
+    if (!dlss_line_new(&s_ngx_lines, msg)) return;
     s_ngx_log_left--;
     const size_t n = strlen(msg);
     fprintf(stderr, "[RSX vulkan] [dlss] ngx: %s%s", msg, (n && msg[n - 1] == '\n') ? "" : "\n");
+}
+
+/* The library has started, or did not: its later lines are left out, and what it said more than once is counted here. */
+static void dlss_ngx_log_end(void)
+{
+    s_ngx_log_left = 0;
+    for (int i = 0; i < s_ngx_lines.n; i++)
+        if (s_ngx_lines.at[i].times > 1) DLSS_LOG("ngx: %u times: %s\n", s_ngx_lines.at[i].times, s_ngx_lines.at[i].text);
+    s_ngx_lines.n = 0;
 }
 
 static int dlss_file_in(const wchar_t* dir)
@@ -107,12 +132,30 @@ static int dlss_file_in(const wchar_t* dir)
 #endif
 }
 
+/* NVIDIA's library starts a program of the driver's at its init (nvngx_update.exe, several at once), which looks on the internet
+ * for newer models and outlives the game. The game brings its own nvngx_dlss.dll and asks for no update, so it is told not to:
+ * the driver's _nvngx.dll reads __NGX_DISABLE_UPDATER, exactly "1", when it is loaded, and then uses the DLL it is given and
+ * nothing out of the update folder. So this has to come before the first NGX call. PS3RECOMP_DLSS_UPDATES=1: as NVIDIA has it.
+ * A value that is there already stays. */
+static void dlss_no_updater(void)
+{
+    const char* e = getenv("PS3RECOMP_DLSS_UPDATES");
+    if ((e && *e == '1') || getenv("__NGX_DISABLE_UPDATER")) return;
+#ifdef _WIN32
+    _putenv_s("__NGX_DISABLE_UPDATER", "1");             /* (this program's own variables only) */
+#else
+    setenv("__NGX_DISABLE_UPDATER", "1", 0);
+#endif
+    DLSS_LOG("NVIDIA's updater is not started (PS3RECOMP_DLSS_UPDATES=1 lets it)\n");
+}
+
 /* the search paths, the logging hook and a log line saying where the DLSS DLL is (once) */
 static const NVSDK_NGX_FeatureCommonInfo* dlss_common(void)
 {
     static int done;
     if (done) return &s_common;
     done = 1;
+    dlss_no_updater();
 #ifdef _WIN32
     DWORD n = GetModuleFileNameW(NULL, s_exe_dir, (DWORD)(sizeof s_exe_dir / sizeof s_exe_dir[0]));
     if (n == 0 || n >= sizeof s_exe_dir / sizeof s_exe_dir[0]) s_exe_dir[0] = 0;
@@ -135,7 +178,7 @@ static const NVSDK_NGX_FeatureCommonInfo* dlss_common(void)
     const char* lv = getenv("PS3RECOMP_DLSS_LOG");
     const int level = lv && *lv ? atoi(lv) : 1;
     if (level > 0) {
-        s_ngx_log_left = level > 1 ? 400 : 80;
+        s_ngx_log_left = level > 1 ? 400 : 60;
         s_common.LoggingInfo.LoggingCallback = dlss_ngx_log;
         s_common.LoggingInfo.MinimumLoggingLevel = level > 1 ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
         s_common.LoggingInfo.DisableOtherLoggingSinks = true;   /* no NGX log files in the game folder */
@@ -172,7 +215,7 @@ extern "C" int vk_dlss_wanted(void)
     static int w = -1;
     if (w < 0) { const char* e = getenv("PS3RECOMP_DLSS_LIVE");
                  const int s = vk_postfx_upscaler_setting();   /* DLSS or Auto */
-                 w = s == 2 || s == 3 || !(e && *e == '0'); }
+                 w = (s == 2 || s == 3 || !(e && *e == '0')) && vk_postfx_camera(); }   /* (no camera: it could never run) */
     return w;
 }
 /* DLSS runs now: NGX ready and DLSS the menu's choice */
@@ -228,11 +271,27 @@ extern "C" int vk_dlss_device_exts(VkInstance inst, VkPhysicalDevice phys, const
     return k;
 }
 
+/* Which of NVIDIA's models. Left to itself the library takes K for DLAA, Quality and Balanced, and the later, larger M and L
+ * for the two modes below them. Those are made for the numbers of 8 bits of the RTX 40 and later: a card before that needs
+ * longer for Performance than for Quality with M (RTX 2070 SUPER at 1080p: 6.5 against 5.5 ms a frame), which leaves the mode
+ * without a sense. So such a card gets K for all of them. PS3RECOMP_DLSS_PRESET=<letter> takes that one, =0 the library's own. */
+static int s_before_40;
+static int dlss_before_40(VkInstance inst, VkPhysicalDevice phys, PFN_vkGetInstanceProcAddr gipa)
+{
+    PFN_vkGetPhysicalDeviceProperties get = gipa ? (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties") : NULL;
+    if (!get) return 0;
+    VkPhysicalDeviceProperties p;
+    get(phys, &p);
+    const char* n = p.deviceName;
+    if (strstr(n, "Ada") || strstr(n, "Blackwell")) return 0;             /* ("RTX 2000 Ada" is a 40) */
+    return strstr(n, "RTX 20") || strstr(n, "RTX 30") || strstr(n, "Quadro RTX") || strstr(n, "TITAN RTX") || strstr(n, "RTX A");
+}
 extern "C" int vk_dlss_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev,
                             PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa)
 {
     if (!vk_dlss_wanted() || D.ok) return D.ok;
     D.dev = dev;
+    s_before_40 = dlss_before_40(inst, phys, gipa);
     const NVSDK_NGX_FeatureCommonInfo* common = dlss_common();
     /* NGX's own verdict for this GPU + driver + OS, before init (says why, unlike Available) */
     {
@@ -253,9 +312,9 @@ extern "C" int vk_dlss_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev
     NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", L".",
                                                               inst, phys, dev, gipa, gdpa, common, NVSDK_NGX_Version_API);
     DLSS_LOG("NGX init: 0x%08X %s\n", (unsigned)r, ngx_result_name(r));
-    if (NVSDK_NGX_FAILED(r)) { s_ngx_log_left = 0; return 0; }
+    if (NVSDK_NGX_FAILED(r)) { dlss_ngx_log_end(); return 0; }
     if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetCapabilityParameters(&D.caps)) || !D.caps) {
-        DLSS_LOG("no capability parameters\n"); s_ngx_log_left = 0; return 0; }
+        DLSS_LOG("no capability parameters\n"); dlss_ngx_log_end(); return 0; }
     int avail = 0, needs_driver = 0, init_res = 0, drv_major = 0, drv_minor = 0;
     const NVSDK_NGX_Result ra = NVSDK_NGX_Parameter_GetI(D.caps, NVSDK_NGX_Parameter_SuperSampling_Available, &avail);
     NVSDK_NGX_Parameter_GetI(D.caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
@@ -270,10 +329,13 @@ extern "C" int vk_dlss_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev
                  : ((NVSDK_NGX_Result)init_res == NVSDK_NGX_Result_FAIL_FeatureNotFound || (!dlss_file_in(s_exe_dir) && !dlss_file_in(s_sdk_dir)))
                      ? "NGX could not find/load nvngx_dlss.dll (see the path line above)"
                      : ngx_result_name((NVSDK_NGX_Result)init_res));
-        s_ngx_log_left = 0;
+        dlss_ngx_log_end();
         return 0;
     }
-    s_ngx_log_left = 0;   /* NGX's own lines only while it starts */
+    dlss_ngx_log_end();   /* NGX's own lines only while it starts */
+    if (s_ngx_log_probes)
+        DLSS_LOG("(%d NGX lines left out: its look for per-app model updates of each feature it knows -- \"failed to load ... "
+                 "from cache\" -- normal for this game, not a DLSS failure; PS3RECOMP_DLSS_LOG=2 shows them)\n", s_ngx_log_probes);
     if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&D.params))) { DLSS_LOG("no parameter map\n"); return 0; }
     D.ok = 1;
     DLSS_LOG("NGX ready, DLSS available\n");
@@ -308,35 +370,109 @@ static void dlss_layouts(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier bar, cons
     bar(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, (uint32_t)n, b);
 }
 
+/* [drs] a feature per ladder step, all made at the first evaluate (never at a step change); D.feature /
+ * D.rw / D.rh are the one in use */
+#define DLSS_STEPS 4
+static struct { int n; uint32_t w[DLSS_STEPS], h[DLSS_STEPS]; NVSDK_NGX_Handle* f[DLSS_STEPS]; unsigned dw, dh; } g_st;
+static void dlss_release_all(void)
+{
+    for (int k = 0; k < DLSS_STEPS; k++) if (g_st.f[k]) { NVSDK_NGX_VULKAN_ReleaseFeature(g_st.f[k]); g_st.f[k] = NULL; }
+    if (D.feature && !g_st.dw) NVSDK_NGX_VULKAN_ReleaseFeature(D.feature);
+    D.feature = NULL; g_st.dw = g_st.dh = 0;
+}
+extern "C" void vk_dlss_set_steps(int n, const uint32_t* w, const uint32_t* h)
+{
+    if (n > DLSS_STEPS) n = DLSS_STEPS;
+    int same = n == g_st.n;
+    for (int k = 0; k < n && same; k++) same = g_st.w[k] == w[k] && g_st.h[k] == h[k];
+    if (same) return;
+    if (D.ok) dlss_release_all();          /* (the setting changed: the GPU was idled for it) */
+    g_st.n = n;
+    for (int k = 0; k < n; k++) { g_st.w[k] = w[k]; g_st.h[k] = h[k]; }
+}
+static int s_model;                    /* vk_dlss_model's letter */
+static int dlss_letter(void)
+{
+    if (s_model) return s_model;
+    const char* e = getenv("PS3RECOMP_DLSS_PRESET");
+    return e && *e >= 'a' && *e <= 'z' ? *e - 32 : e ? *e : 0;
+}
+extern "C" void vk_dlss_model(int letter)
+{
+    if (letter == s_model) return;
+    if (D.ok) dlss_release_all();
+    s_model = letter;
+}
+extern "C" int vk_dlss_reads_mask(unsigned iw, unsigned ow)
+{
+    static int set = -2;
+    if (set == -2) { const char* e = getenv("PS3RECOMP_UP_DLSS_MASK"); set = e && *e ? *e != '0' : -1; }
+    if (set >= 0) return set;
+    const int letter = dlss_letter();
+    (void)iw; (void)ow;
+    /* K and M: measured, the same numbers with and without. NVIDIA's guide (310.4 on, "Biasing the Current Frame") says it of all the newer
+     * ones, and that only F still reads it. The library's own choice is K, L or M */
+    return letter == 'E' || letter == 'F';
+}
+static void dlss_pick_model(void)
+{
+    const int letter = dlss_letter();
+    const unsigned v = letter >= 'E' && letter <= 'O' ? (unsigned)(letter - 'A' + 1) : (letter != '0' && s_before_40) ? (unsigned)NVSDK_NGX_DLSS_Hint_Render_Preset_K : 0u;
+    static int hinted;                                      /* (what was asked for stays in the parameters until it is taken back) */
+    if (!v && !hinted) return;
+    if ((letter >= 'E' && letter <= 'O') || hinted) {
+        const unsigned all = letter >= 'E' && letter <= 'O' ? v : 0u;
+        NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, all);
+        NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, all);
+        NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, all);
+        hinted = 1;
+    }
+    NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, v);
+    NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, v);
+    static unsigned said;
+    if (v && said != v && (said = v)) DLSS_LOG("model %c%s (PS3RECOMP_DLSS_PRESET)\n", 'A' + (int)v - 1, letter ? "" : " for Performance too: this card is older than the RTX 40");
+}
+static int dlss_make(VkCommandBuffer cmd, unsigned iw, unsigned ih, unsigned ow, unsigned oh, NVSDK_NGX_Handle** f)
+{
+    NVSDK_NGX_DLSS_Create_Params cp;
+    memset(&cp, 0, sizeof cp);
+    cp.Feature.InWidth = iw; cp.Feature.InHeight = ih;
+    cp.Feature.InTargetWidth = ow; cp.Feature.InTargetHeight = oh;
+    /* the quality preset from the scale (DLSS uses it for its tuning; the size is ours) */
+    const float k = (float)iw / (float)ow;
+    cp.Feature.InPerfQualityValue = k >= 0.99f ? NVSDK_NGX_PerfQuality_Value_DLAA
+                                  : k >= 0.64f ? NVSDK_NGX_PerfQuality_Value_MaxQuality
+                                  : k >= 0.56f ? NVSDK_NGX_PerfQuality_Value_Balanced
+                                  : k >= 0.45f ? NVSDK_NGX_PerfQuality_Value_MaxPerf
+                                               : NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+    cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;   /* not HDR, not jittered MVs, depth not inverted */
+    dlss_pick_model();
+    const NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(D.dev, cmd, 1, 1, f, D.params, &cp);
+    if (NVSDK_NGX_FAILED(r) || !*f) { DLSS_LOG("feature creation failed (0x%08X)\n", (unsigned)r); *f = NULL; return 0; }
+    DLSS_LOG("feature %ux%u -> %ux%u (preset value %d)\n", iw, ih, ow, oh, (int)cp.Feature.InPerfQualityValue);
+    return 1;
+}
+
 extern "C" int vk_dlss_evaluate(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier bar,
                                 const vk_dlss_image* color, const vk_dlss_image* depth, const vk_dlss_image* mv,
                                 const vk_dlss_image* mask, const vk_dlss_image* out,
                                 float jx, float jy, int reset, float frame_ms)
 {
     if (!D.ok || !color || !depth || !mv || !out) return 0;
-    if (!D.feature || D.rw != color->w || D.rh != color->h || D.dw != out->w || D.dh != out->h) {
-        if (D.feature) { NVSDK_NGX_VULKAN_ReleaseFeature(D.feature); D.feature = NULL; }
-        NVSDK_NGX_DLSS_Create_Params cp;
-        memset(&cp, 0, sizeof cp);
-        cp.Feature.InWidth = color->w; cp.Feature.InHeight = color->h;
-        cp.Feature.InTargetWidth = out->w; cp.Feature.InTargetHeight = out->h;
-        /* the quality preset from the scale (DLSS uses it for its tuning; the size is ours) */
-        const float k = (float)color->w / (float)out->w;
-        cp.Feature.InPerfQualityValue = k >= 0.99f ? NVSDK_NGX_PerfQuality_Value_DLAA
-                                      : k >= 0.64f ? NVSDK_NGX_PerfQuality_Value_MaxQuality
-                                      : k >= 0.56f ? NVSDK_NGX_PerfQuality_Value_Balanced
-                                      : k >= 0.45f ? NVSDK_NGX_PerfQuality_Value_MaxPerf
-                                                   : NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-        cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;   /* not HDR, not jittered MVs, depth not inverted */
-        /* Performance's default model (M) costs more GPU time than Quality's (K): an RTX 3050 at 1080p, 11.1 ms a frame
-         * against 9.6 -- the mode meant to be lighter was the heavier one. K for it too (PS3RECOMP_DLSS_PERF_PRESET). */
-        { const char* e = getenv("PS3RECOMP_DLSS_PERF_PRESET");
-          NVSDK_NGX_Parameter_SetUI(D.params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
-                                    e && *e ? (unsigned)atoi(e) : (unsigned)NVSDK_NGX_DLSS_Hint_Render_Preset_K); }
-        const NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(D.dev, cmd, 1, 1, &D.feature, D.params, &cp);
-        if (NVSDK_NGX_FAILED(r) || !D.feature) { DLSS_LOG("feature creation failed (0x%08X)\n", (unsigned)r); D.ok = 0; return 0; }
+    int at = -1;                                     /* [drs] the step this input is */
+    for (int k = 0; k < g_st.n; k++) if (g_st.w[k] == color->w && g_st.h[k] == color->h) at = k;
+    if (at >= 0) {
+        if (g_st.dw != out->w || g_st.dh != out->h) {
+            dlss_release_all();
+            g_st.dw = out->w; g_st.dh = out->h;
+            for (int k = 0; k < g_st.n; k++) if (!dlss_make(cmd, g_st.w[k], g_st.h[k], out->w, out->h, &g_st.f[k])) { D.ok = 0; return 0; }
+        }
+        if (D.feature != g_st.f[at]) reset = 1;
+        D.feature = g_st.f[at]; D.rw = color->w; D.rh = color->h; D.dw = out->w; D.dh = out->h;
+    } else if (!D.feature || g_st.dw || D.rw != color->w || D.rh != color->h || D.dw != out->w || D.dh != out->h) {
+        dlss_release_all();
+        if (!dlss_make(cmd, color->w, color->h, out->w, out->h, &D.feature)) { D.ok = 0; return 0; }
         D.rw = color->w; D.rh = color->h; D.dw = out->w; D.dh = out->h;
-        DLSS_LOG("feature %ux%u -> %ux%u (preset value %d)\n", D.rw, D.rh, D.dw, D.dh, (int)cp.Feature.InPerfQualityValue);
         reset = 1;
     }
     const vk_dlss_image* ins[4] = { color, depth, mv, mask };
@@ -370,7 +506,7 @@ extern "C" int vk_dlss_state(void) { return vk_postfx_upscaler() != 2 ? 1 : D.ok
 
 extern "C" void vk_dlss_shutdown(void)
 {
-    if (D.feature) NVSDK_NGX_VULKAN_ReleaseFeature(D.feature);
+    dlss_release_all();
     if (D.params) NVSDK_NGX_VULKAN_DestroyParameters(D.params);
     if (D.ok || D.caps) NVSDK_NGX_VULKAN_Shutdown1(D.dev);
     memset(&D, 0, sizeof D);
@@ -379,6 +515,9 @@ extern "C" void vk_dlss_shutdown(void)
 #else   /* built without the SDK */
 extern "C" int vk_dlss_wanted(void) { return 0; }
 extern "C" int vk_dlss_active(void) { return 0; }
+extern "C" void vk_dlss_set_steps(int n, const uint32_t* w, const uint32_t* h) { (void)n; (void)w; (void)h; }
+extern "C" int vk_dlss_reads_mask(unsigned iw, unsigned ow) { (void)iw; (void)ow; return 0; }
+extern "C" void vk_dlss_model(int letter) { (void)letter; }
 extern "C" int vk_dlss_ready(void) { return 0; }
 extern "C" int vk_dlss_instance_exts(const char** out, int max) { (void)out; (void)max; return 0; }
 extern "C" int vk_dlss_device_exts(VkInstance i, VkPhysicalDevice p, const char** out, int max) { (void)i; (void)p; (void)out; (void)max; return 0; }

@@ -46,6 +46,24 @@ typedef struct ps3_msgdlg_provider {
 
 PS3_MSGDLG_SHARED ps3_msgdlg_provider g_ps3_msgdlg = { 0, 0, 0 };
 
+/* Read once, then called: the overlay takes its functions away when the game quits (as in ps3_savedlg.h). */
+static inline int ps3_msgdlg_there(void) { return __atomic_load_n(&g_ps3_msgdlg.open, __ATOMIC_ACQUIRE) != 0; }
+static inline int ps3_msgdlg_open(unsigned id, const char* text, int buttons, int default_no, int can_cancel, int is_error, ps3_msgdlg_answer_fn answer)
+{
+    int (*fn)(unsigned, const char*, int, int, int, int, ps3_msgdlg_answer_fn) = __atomic_load_n(&g_ps3_msgdlg.open, __ATOMIC_ACQUIRE);
+    return fn ? fn(id, text, buttons, default_no, can_cancel, is_error, answer) : 0;
+}
+static inline void ps3_msgdlg_close(unsigned id)
+{
+    void (*fn)(unsigned) = __atomic_load_n(&g_ps3_msgdlg.close, __ATOMIC_ACQUIRE);
+    if (fn) fn(id);
+}
+static inline void ps3_msgdlg_notice(const char* text)
+{
+    void (*fn)(const char*) = __atomic_load_n(&g_ps3_msgdlg.notice, __ATOMIC_ACQUIRE);
+    if (fn) fn(text);
+}
+
 #ifdef __cplusplus
 }
 #endif

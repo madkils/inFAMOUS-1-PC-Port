@@ -276,27 +276,6 @@ static inline void vm_shutdown(void)
  * Memory region commit / protect
  * -----------------------------------------------------------------------*/
 
-#ifdef _WIN32
-/* PS3_LARGE_PAGES: those ranges are committed up front and Windows refuses a second commit
- * inside a large page. Already committed and writable all along = done; a part outside them is
- * committed on its own. (Out of line: vm_commit keeps its shape, so its callers keep their profile.) */
-__attribute__((noinline, unused)) static int32_t vm__commit_large(uint32_t addr, uint32_t size)
-{
-    uint8_t* p = vm_base + addr;
-    uint8_t* const end = p + size;
-    while (p < end) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE) {
-            p = (uint8_t*)mbi.BaseAddress + mbi.RegionSize;
-            continue;
-        }
-        if (!VirtualAlloc(p, VM_PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE)) return CELL_ENOMEM;
-        p += VM_PAGE_SIZE;
-    }
-    return CELL_OK;
-}
-#endif
-
 static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
     if (!VM_READY) return CELL_EFAULT;
@@ -304,7 +283,7 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 
 #ifdef _WIN32
     if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
-        return vm__commit_large(addr, size);
+        return CELL_ENOMEM;
 #else
     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
         return CELL_ENOMEM;

@@ -170,7 +170,7 @@ static void fd_report(void);              /* (fastdraw) rsx_draw_fast.inc */
  * getters in this file, rsx_dispatch.c and rsx_vertex_compact.c):
  *   PROG  eng_vertex_layout -> eng_guest_programs: eng_vp_current (0x1EA0 and
  *         the vp words, vp_gen), eng_fp_current (0x08E4 + the program bytes).
- *   RS    rsx_draw_engine_decode_render_state: 0x0304..0x0364, 0x036C, 0x0370,
+ *   RS    rsx_draw_engine_decode_render_state: 0x0304..0x0364 (not 0x034C, 0x0354, 0x0358), 0x036C, 0x0370,
  *         0x0A6C..0x0A74, 0x1830, 0x1834, 0x183C, 0x1D78 (CLAMP_CULL_FLIP),
  *         0x0208 (surface format: alpha_ref_format, rt_fp16).
  *   SURF  eng_current_target_set / rsx_dsp_get_surface: 0x0180..0x01BC (DMA
@@ -206,8 +206,15 @@ static void dl_map_init(void)
     dl_map(0x0304, 0x0318, DLG_RS);       /* alpha test, blend enable / factors */
     dl_map(0x0320, 0x0330, DLG_RS);       /* blend equation, colour mask, stencil */
     dl_map(0x0338, 0x0364, DLG_RS);       /* stencil, two-sided, back stencil */
+    /* The back face's write mask, reference and compare mask are not among them: no stage reads them (the decoder takes
+     * the front face's three for both faces, and the backend sets one reference for both), so a change of them changes no
+     * draw. inFAMOUS writes the back reference with the front one whenever the next object's stencil value differs, and
+     * each such draw lost its render state and its pipeline. PS3RECOMP_ENG_DELTA_BSREF=0 = in the group, as before. */
+    { const char* e = getenv("PS3RECOMP_ENG_DELTA_BSREF");
+      if (!(e && *e == '0')) s_dl_rg[0x034Cu >> 2] = s_dl_rg[0x0354u >> 2] = s_dl_rg[0x0358u >> 2] = 0; }
     dl_map(0x036C, 0x0370, DLG_RS);       /* MRT blend / colour mask */
     dl_map(0x0380, 0x0388, DLG_TEX);      /* depth bounds: a texture unit + a program variant */
+    dl_map(0x0380, 0x0380, DLG_RS);       /* (M3) the device's own test: its enable is render state */
     dl_map(0x08E4, 0x08E4, DLG_PROG);     /* SET_SHADER_PROGRAM */
     dl_map(0x0900, 0x097C, DLG_TEX);      /* vertex texture units */
     dl_map(0x0A00, 0x0A3C, DLG_SURF);     /* viewport */
@@ -233,7 +240,7 @@ static void dl_map_init(void)
      * and their pointers, immediate vertex words, semaphores, clear values, and
      * the registers only code every draw runs reads (dl_map_init's comment) */
     static const u32 out[][2] = {
-        { 0x0100, 0x0110 }, { 0x0334, 0x0334 }, { 0x031C, 0x031C }, { 0x08C0, 0x08C4 }, { 0x0A68, 0x0A68 },
+        { 0x0100, 0x0110 }, { 0x0334, 0x0334 }, { 0x034C, 0x034C }, { 0x0354, 0x0358 }, { 0x031C, 0x031C }, { 0x08C0, 0x08C4 }, { 0x0A68, 0x0A68 },
         { 0x0A78, 0x0A7C }, { 0x0A80, 0x0AFC }, { 0x0B80, 0x0BFC }, { 0x1500, 0x15BC }, { 0x1714, 0x1714 },
         { 0x1808, 0x1808 }, { 0x1814, 0x1818 }, { 0x1824, 0x1824 }, { 0x1880, 0x19FC }, { 0x1D6C, 0x1D74 },
         { 0x1D88, 0x1D94 }, { 0x1E40, 0x1E7C }, { 0x1E9C, 0x1E9C }, { 0x1EFC, 0x1F7C } };
@@ -364,7 +371,14 @@ static int dl_prog_same(void)
     if (!s_dl.vp) return 1;               /* no transform program: the registers and vp words decide */
     const eng_fp_memo* fp = s_dl.fp;
     if (!fp) return rsx_dsp_reg(&g.rsx, 0x08E4) == 0;   /* unreadable then may be readable now */
+    if (fp->prep || fp->stays) {          /* the place by the register, as it may stand again after another draw's: the entry's own */
+        u32 loc = 0;                      /* loc and off are those of the last draw that took it, a list's for instance */
+        const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
+        if (fp->prep) return eng_pm_same((eng_fp_memo*)fp, loc, off);   /* (PS3_PC_MATERIALS) a block: its mark and number */
+        return pp_take(loc, off) == fp;   /* (PS3_PC_PROGRAM_PLACES) */
+    }
     const u8* uc = eng_guest_ptr(NULL, fp->loc, fp->off, fp->size);
+    eng_pm_count(PM_COMPARED, 1); eng_pm_count(PM_BYTES, fp->size);
     return uc && !memcmp(fp->bytes, uc, fp->size);
 }
 
@@ -376,16 +390,42 @@ static int dl_prog_retarget(void)
 {
     s_pfn[1]++;
     eng_fp_memo* m = (eng_fp_memo*)s_dl.fp;
+    if (m && m->prep) {                   /* (PS3_PC_MATERIALS) another block of the same program: its rows, nothing else moves */
+        if (g.rsx.vp_gen != s_dl.vp_gen || rsx_dsp_vp_start(&g.rsx) != s_dl.vp_start || !rsx_dsp_reg(&g.rsx, 0x08E4)) { s_pfn[2]++; return 0; }
+        u32 at = 0;
+        const u32 to = rsx_dsp_fragment_program(&g.rsx, &at);
+        if (!eng_pm_same(m, at, to)) { s_pfn[3]++; return 0; }
+        s_pfn[0]++;
+        return 1;
+    }
+    if (m && s_pp.on > 0 && g.rsx.vp_gen == s_dl.vp_gen && rsx_dsp_vp_start(&g.rsx) == s_dl.vp_start && rsx_dsp_reg(&g.rsx, 0x08E4)) {
+        /* (PS3_PC_PROGRAM_PLACES) the last draw's program or the new one has an entry for good: that one is not patched and moved,
+         * the draw takes the other entry instead, if only the constants are others */
+        u32 at = 0;
+        const u32 to = rsx_dsp_fragment_program(&g.rsx, &at);
+        const eng_fp_memo* q = pp_take(at, to);
+        if (!q && m->stays) q = eng_fp_current();
+        if (q) {
+            if (!pp_same_kind(m, q)) { s_pfn[3]++; return 0; }
+            s_dl.fp = q;
+            if (!s_dl.pipe_fixed) s_dl.fp_constants = &q->constants;
+            s_pfn[0]++;
+            return 1;
+        }
+    }
+    if (m && m->stays) { s_pfn[2]++; return 0; }
     if (!m || !m->kp_ok || !m->size || g.rsx.vp_gen != s_dl.vp_gen || rsx_dsp_vp_start(&g.rsx) != s_dl.vp_start ||
         s_fp_kpatch > 0 || !rsx_dsp_reg(&g.rsx, 0x08E4)) { s_pfn[2]++; return 0; }
     u32 loc = 0;
     const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
     const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
+    eng_pm_count(PM_COMPARED, 1); eng_pm_count(PM_BYTES, m->size);
     if (!uc || !eng_fp_kp_refresh(m, uc)) { s_pfn[3]++; return 0; }
     const u32 i = (u32)(m - s_fp_memo);
     m->loc = loc; m->off = off;
     m->used = ++s_memo_clock;
     if (i < ENG_FP_MEMO_MAX) { s_fp_key[i] = ((u64)loc << 32) | off; s_fp_use[i] = m->used; }
+    pp_note(loc, off, m);
     s_pfn[0]++;
     return 1;
 }
@@ -509,10 +549,16 @@ static int dl_mo_progs_ok(const dl_mo* m)
     }
     if (!m->fp) return !m->vp || rsx_dsp_reg(&g.rsx, 0x08E4) == 0;
     const eng_fp_memo* fp = m->fp;
+    if (fp->stays) {                      /* (PS3_PC_PROGRAM_PLACES) never another program's: is it still the one at this place? */
+        u32 at = 0;
+        const u32 to = rsx_dsp_fragment_program(&g.rsx, &at);
+        return pp_take(at, to) == fp;
+    }
     if (fp->size != m->fp_size || fp->structural != m->fp_struct || fp->loc != m->fp_loc || fp->off != m->fp_off) return 0;
     u32 loc = 0;
     const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
     if (off != fp->off || loc != fp->loc) return 0;
+    if (fp->prep) return eng_pm_same((eng_fp_memo*)fp, loc, off);
     const u8* uc = eng_guest_ptr(NULL, fp->loc, fp->off, fp->size);
     return uc && !memcmp(fp->bytes, uc, fp->size);
 }
@@ -719,6 +765,20 @@ static void dl_vfail(const char* part, const char* what)
 }
 #define DL_W(cond, name) do { if (cond) wp += snprintf(w + wp, sizeof w - (size_t)wp, "%s%s", wp ? " " : "", name); } while (0)
 
+/* For the check: the same program in another memo entry is no difference. dl_prog_retarget moves the last draw's entry to the
+ * new address, and the whole lookup may find an older entry there with the same bytes (inFAMOUS patches a material's
+ * constants into a few copies of its program and goes round them). */
+static int dl_fp_equal(const eng_fp_memo* a, const eng_fp_memo* b)
+{
+    if (a == b) return 1;
+    return a && b && a->loc == b->loc && a->off == b->off && a->size == b->size && a->structural == b->structural &&
+           !memcmp(a->bytes, b->bytes, a->size);
+}
+static int dl_fpc_equal(const rsx_fp_constant_block* a, const rsx_fp_constant_block* b)
+{
+    if (a == b) return 1;
+    return a && b && a->count == b->count && !memcmp(a->values, b->values, (size_t)a->count * 16u);
+}
 static void dl_prog_restore(rsx_vertex_layout_plan* layout)
 {
     eng_guest_programs_carry(s_dl.vp, s_dl.fp);
@@ -730,7 +790,7 @@ static void dl_prog_note(const rsx_vertex_layout_plan* layout, int check)
     if (check) {
         char w[160]; int wp = 0; w[0] = 0;
         DL_W(s_gp_vp != s_dl.vp, "vp-memo");
-        DL_W(s_gp_fp != s_dl.fp, "fp-memo");
+        DL_W(!dl_fp_equal(s_gp_fp, s_dl.fp), "fp-memo");
         DL_W(layout->mask != s_dl.layout.mask || layout->stride != s_dl.layout.stride ||
              layout->count != s_dl.layout.count || memcmp(layout->attrs, s_dl.layout.attrs, sizeof layout->attrs) ||
              memcmp(layout->slot_by_attr, s_dl.layout.slot_by_attr, sizeof layout->slot_by_attr), "layout");
@@ -822,7 +882,7 @@ static void dl_pipe_note(u32 pipeline, int fixed, int check)
         DL_W(pipeline != s_dl.pipeline, "handle");
         DL_W(fixed != s_dl.pipe_fixed, "fixed");
         DL_W(s_fbf.applied != s_dl.fbf_applied, "framebuffer-fetch");
-        DL_W(g.fp_constants != s_dl.fp_constants, "fp-constants");
+        DL_W(!dl_fpc_equal(g.fp_constants, s_dl.fp_constants), "fp-constants");
         if (wp) dl_vfail("pipeline", w);
     }
     s_dl.pipeline = pipeline; s_dl.pipe_fixed = fixed;

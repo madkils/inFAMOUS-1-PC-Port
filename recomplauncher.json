@@ -1,0 +1,182 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "inFAMOUS: PC port, Beta 2, por Matheus Walysson",
+  "repo": "madkils/inFAMOUS-1-PC-Port",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your inFAMOUS for the PS3: the folder that holds PS3_GAME, a disc image (.iso), or a copy from the PlayStation Store (its folder or .pkg)",
+      "help": "The European disc is the one that is tested. Setup looks at any other copy and says so when it does not work yet. A folder has to be a decrypted copy, as RPCS3 plays it. The game is copied into the port's folder (5.7 GB); your copy stays as it is and is not needed afterwards. No RPCS3 is needed.",
+      "role": "game",
+      "formats": [{"type": "folder"}, {"type": "file", "extensions": ["iso", "pkg"]}]
+    },
+    {
+      "id": "disckey",
+      "label": "The key of an encrypted disc image (.dkey or .ird), or your license for a copy from the PlayStation Store (.rap)",
+      "help": "Only when that file is not beside the game. A key has the name of its .iso, a license keeps its own long name.",
+      "role": "other",
+      "optional": true,
+      "formats": [{"type": "file", "extensions": ["dkey", "ird", "key", "rap"]}]
+    }
+  ],
+  "prepare": {
+    "program": ["RecompLauncher.cmd", "setup.sh"],
+    "args": ["--prepare", "--game={input:game}", "--disc-key={input:disckey}"],
+    "label": "Building the game from your copy: 10 minutes on a fast PC, up to an hour on a slow one, and 0.2 GB of downloads (Linux: 2.3 GB). Nothing is installed in your system",
+    "done": ["{install}/work/launcher-built-with.txt"],
+    "keeps_copy": true
+  },
+  "start": {"program": ["RecompLauncher.cmd", "setup.sh"], "args": ["--play"], "opens": "game"},
+  "system": {
+    "windows": {"version": "10", "graphics": {"vulkan": "1.0"}},
+    "linux": {"glibc": "2.35", "graphics": {"vulkan": "1.0"}},
+    "minimum": {
+      "os": "64-bit Windows 10 (1803) or 11, or a 64-bit Linux from 2022 or later",
+      "cpu": "A 64-bit processor with SSE4.2 (Intel from 2009, AMD from 2011 on). AVX2 is faster, but not needed",
+      "gpu": "A graphics card with a current Vulkan driver",
+      "storage": "About 10 GB while it installs (Linux: 13 GB), about 7 GB afterwards, on a drive in this PC"
+    },
+    "notes": "This is the first version. It is tested on Windows 11 with an NVIDIA card and on Ubuntu 22.04 with an AMD card. AMD cards on Windows, RTX 40 and 50 cards, Windows 10 and the Steam Deck have not been tried yet. Setup needs the internet."
+  },
+  "config": [{"id": "main", "format": "ini", "file": [{"path": "{data}/settings.ini"}]}],
+  "saves": [
+    "{data}/gamedata/dev_hdd0/home/00000001/savedata",
+    "{data}/settings.ini",
+    "{data}/input.toml"
+  ],
+  "folders": {
+    "game": [{"path": "{install}/game/disc"}],
+    "saves": [{"path": "{data}/gamedata/dev_hdd0/home/00000001/savedata"}],
+    "logs": [{"path": "{data}/logs"}],
+    "settings": [{"path": "{data}"}],
+    "trophies": [{"path": "{data}/gamedata/dev_hdd0/home/00000001/trophy"}]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Saves",
+      "help": "Your saves. Before a start that finds them changed the port copies them to saves-backup, the newest 20 times.",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Logs",
+      "help": "What the last start and the game wrote. For a report on GitHub use \"Make a report.cmd\" (Linux: setup.sh --report) in the port's folder: it takes your name and folders out.",
+      "open": "logs"
+    },
+    {
+      "id": "settings",
+      "label": "Settings file",
+      "help": "settings.ini: these settings and all the others of the game's own menu (F2).",
+      "open": "settings"
+    }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "69": "The game or its setup is running already. Close the game, or let the setup finish, then try again.",
+    "70": "Files of the port are missing from its folder. Install it again from the launcher.",
+    "71": "There is no game in what you chose. Choose the folder that holds PS3_GAME, a disc image (.iso), or a copy from the PlayStation Store (its folder or .pkg).",
+    "72": "This copy cannot be used: it is not whole, not decrypted, was changed, or is an edition that the port does not work with yet. The last lines say which.",
+    "73": "There is not enough free space on the drive with the port: about 10 GB are needed while it installs (Linux: 13 GB).",
+    "74": "Something could not be downloaded. Check the internet connection, then set it up again: it goes on where it stopped.",
+    "77": "This PC cannot run the port. It needs 64-bit Windows 10 (1803), Windows 11 or a Linux from 2022 on, a processor with SSE4.2 and a graphics driver with Vulkan. With Smart App Control turned on, Windows does not start a game that was built on the PC.",
+    "78": "The port cannot work in its folder: it is on a network drive, in OneDrive, or cannot be written to. Install it into a folder of your own on a drive in this PC.",
+    "79": "The build stopped. The last lines say why. Set it up again to go on from there; if it stops again, please open an issue at github.com/madkils/inFAMOUS-1-PC-Port with work/logs/setup.log from the port's folder.",
+    "80": "The game is not built yet, or a part of it is gone. Set it up on the game's page.",
+    "81": "The game stopped with an error. Please open an issue at github.com/madkils/inFAMOUS-1-PC-Port; Logs has what it wrote.",
+    "82": "The game could not start. Update the graphics driver, then try again. Logs has what it wrote (game.log).",
+    "83": "Windows or an antivirus program did not let a part of the port run, or took it away. Let it leave the port's folder alone, then set the game up again. On a PC of work or school, ask whoever manages it.",
+    "84": "A file of yours is missing that opens this copy. An encrypted disc image needs its key: a .dkey or .ird file, beside the .iso under the same name. A copy from the PlayStation Store needs your license for it: a .rap file."
+  },
+  "looks": {
+    "allowed": false,
+    "reason": "The port has its own picture options in the game (F2), and ReShade has not been tried with its Vulkan renderer."
+  },
+  "groups": [{"id": "Display"}, {"id": "Audio and language"}],
+  "settings": [
+    {
+      "id": "fps",
+      "label": "Frame rate cap",
+      "group": "Display",
+      "help": "60 is the target. Higher caps suit 120 Hz+ screens.",
+      "choices": [
+        {"label": "30", "set": {"PS3RECOMP_FPS_CAP": "30"}},
+        {"label": "60", "set": {"PS3RECOMP_FPS_CAP": "60"}},
+        {"label": "72", "set": {"PS3RECOMP_FPS_CAP": "72"}},
+        {"label": "120", "set": {"PS3RECOMP_FPS_CAP": "120"}},
+        {"label": "144", "set": {"PS3RECOMP_FPS_CAP": "144"}},
+        {"label": "Unlimited", "set": {"PS3RECOMP_FPS_CAP": "0"}}
+      ],
+      "defaults": {"PS3RECOMP_FPS_CAP": "60"}
+    },
+    {
+      "id": "present",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "Fast: low input lag, no tearing. Off may tear.",
+      "choices": [
+        {"label": "On", "set": {"PS3RECOMP_VK_PRESENT": "fifo"}},
+        {"label": "Fast (Mailbox)", "set": {"PS3RECOMP_VK_PRESENT": "mailbox"}},
+        {"label": "Off (Immediate)", "set": {"PS3RECOMP_VK_PRESENT": "immediate"}}
+      ],
+      "defaults": {"PS3RECOMP_VK_PRESENT": "mailbox"}
+    },
+    {
+      "id": "full",
+      "label": "Fullscreen",
+      "group": "Display",
+      "help": "Borderless. Also Alt+Enter or F11.",
+      "choices": [
+        {"label": "On", "set": {"PS3RECOMP_VK_FULLSCREEN": "1"}},
+        {"label": "Off", "set": {"PS3RECOMP_VK_FULLSCREEN": "0"}}
+      ],
+      "defaults": {"PS3RECOMP_VK_FULLSCREEN": "0"}
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "group": "Display",
+      "help": "Auto follows your screen. Ultrawide shows more at the sides, 16:10 and 4:3 more above and below.",
+      "choices": [
+        {"label": "Auto", "set": {"PS3RECOMP_ASPECT": "auto"}},
+        {"label": "16:9", "set": {"PS3RECOMP_ASPECT": "16:9"}},
+        {"label": "21:9", "set": {"PS3RECOMP_ASPECT": "21:9"}},
+        {"label": "32:9", "set": {"PS3RECOMP_ASPECT": "32:9"}},
+        {"label": "16:10", "set": {"PS3RECOMP_ASPECT": "16:10"}},
+        {"label": "4:3", "set": {"PS3RECOMP_ASPECT": "4:3"}}
+      ],
+      "defaults": {"PS3RECOMP_ASPECT": "auto"}
+    },
+    {
+      "id": "fov",
+      "label": "Field of view",
+      "group": "Display",
+      "help": "100% is the game's own camera.",
+      "slider": {"key": "PS3_FOV", "min": 70, "max": 130, "step": 5, "format": "%d"},
+      "defaults": {"PS3_FOV": "100"}
+    },
+    {
+      "id": "vol",
+      "label": "Master volume",
+      "group": "Audio and language",
+      "help": "All game sound.",
+      "slider": {"key": "PS3_AUDIO_VOLUME", "min": 0, "max": 100, "step": 5, "format": "%d"},
+      "defaults": {"PS3_AUDIO_VOLUME": "100"}
+    },
+    {
+      "id": "menulang",
+      "label": "Menu language",
+      "group": "Audio and language",
+      "help": "The language of the F2 menu and its messages.",
+      "choices": [
+        {"label": "Automatic", "set": {"PS3_MENU_LANG": "auto"}},
+        {"label": "English", "set": {"PS3_MENU_LANG": "en"}},
+        {"label": "Arabic", "set": {"PS3_MENU_LANG": "ar"}},
+        {"label": "Chinese (simplified)", "set": {"PS3_MENU_LANG": "zh"}},
+        {"label": "Portuguese (Brazil)", "set": {"PS3_MENU_LANG": "pt"}}
+      ],
+      "defaults": {"PS3_MENU_LANG": "auto"}
+    }
+  ]
+}

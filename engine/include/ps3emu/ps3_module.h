@@ -31,10 +31,17 @@
 #pragma once
 #include <stdint.h>
 
-#define PS3_MODULE_ABI 2   /* 2: track A (the lean-memory imports, g_ppu_icall_tbl) */
+#define PS3_MODULE_ABI 22   /* 2: track A (the lean-memory imports, g_ppu_icall_tbl); 3: pcr_mesh has refs / uid (skin-store); 4: ppu_hook_set (natives/main); 5: edge223_register; 6: ppu_hook_get (natives/main checks) or rsx_pcr_list_submit_fin (list final state on the host); 7: both; 8: inf2_gfx_ops (natives/main: ops instead of PS3 words); 9: wc_* (natives/main: the world clock); 10: pc_skin_on / pc_skin_find (pc/skin), inf2_tick_phase (pc/tick); 12: pc_light_gather_wanted (pc/gpu), pc_phys_host_table (pc/phys), wc_steady (11 was one of them on its branch); 13: pc_stat_slot, pc_switch_add (pc_stats.h); 14: pc_pose_host_table (pc/pose); 15: rsx_pcr_mesh_gen_ptr (live model mods); 16: pc_wait_host_table (pc_wait_host.h); 17: g_spu_bi_targets; 18: pc_city_host_table (pc_city_inf1.h); 19: spu_edge_vp_scales; 20: wws_njob_register; 21: wws_njob_differ; 22: rsx_wt_same */
 
 /* File names, next to the engine exe (PS3_GAME_MODULE=<path> overrides). */
-#if defined(_WIN32)
+#include "ps3_title.h"
+#if !PS3_TITLE_INF2 && defined(_WIN32)
+#  define PS3_MODULE_FILE "InfamousGame.dll"
+#  define PS3_MODULE_FILE_V2 "InfamousGame_v2.dll"
+#elif !PS3_TITLE_INF2
+#  define PS3_MODULE_FILE "libInfamousGame.so"
+#  define PS3_MODULE_FILE_V2 "libInfamousGame_v2.so"
+#elif defined(_WIN32)
 #  define PS3_MODULE_FILE "Infamous2Game.dll"
 #  define PS3_MODULE_FILE_V2 "Infamous2Game_v2.dll"
 #elif defined(__APPLE__)
@@ -68,8 +75,10 @@ typedef int  (*ps3_mv_put_rsx_hook_fn)(uint32_t ea, uint32_t size);  /* g_spu_pu
     R(unsigned char, g_ppu_toc_ok, [PS3_MODULE_TOC_MAX]) \
     R(volatile uint8_t, g_ppu_patch, [256]) \
     R(volatile uint8_t, g_spu_patch, [PS3_MODULE_SPU_PATCH]) \
-    R(uint8_t, g_spu_stack_reset_hint, [1024]) \
+    R(uint8_t, g_spu_stack_reset_hint, [4096]) \
     R(volatile int, g_spu_const_bi, ) \
+    R(volatile int, g_spu_group_entry, ) \
+    R(volatile int, g_spu_bi_targets, ) \
     R(uint32_t, g_spu_depth_max_pub, ) \
     R(volatile int, g_spu_direct, ) \
     R(int, g_spu_drain_inline, ) \
@@ -107,26 +116,47 @@ typedef int  (*ps3_mv_put_rsx_hook_fn)(uint32_t ea, uint32_t size);  /* g_spu_pu
 /* The engine functions the module calls (Windows slots, Linux exports), and the C library
  * functions the lifted code calls (the module has no C library of its own on Windows: the
  * engine hands it its own). F(name). */
+#define PS3_MODULE_HAS_WORLDCLOCK 1    /* the wc_* names below: natives/main/space_world.cpp keeps answers by them */
 #define PS3_MODULE_IMPORTS(F) \
     F(lv2_syscall) F(ps3_hle_call) F(ps3_indirect_call) F(ps3_ms_now) \
-    F(ppu_hook_register) F(ppu_patch_register) F(ppu_resv_line_note) F(ppu_stdcx64) F(ppu_stwcx32) \
+    F(ppu_hook_register) F(ppu_hook_set) /* natives/main */ F(ppu_patch_register) F(ppu_resv_line_note) F(ppu_stdcx64) F(ppu_stwcx32) \
     F(ppu_store_coh_notify) F(ppu_store_pm_recheck) F(ppu_timebase_now) F(ppu_toc_fold_register) \
     F(ppu_toc_write_hit) F(prx_static_register) \
     F(ppu_lean_mem_register) F(ppu_lean_st8) F(ppu_lean_st16) F(ppu_lean_st32) F(ppu_lean_st64) \
     F(vm_read8) F(vm_read16) F(vm_read32) F(vm_read64) \
     F(vm_write8) F(vm_write16) F(vm_write32) F(vm_write64) \
-    F(spu_begin_image) F(spu_coh_is_reserved) F(spu_coh_notify_write_except) F(spu_drain_call) \
+    F(spu_begin_image) F(spu_bisl_ib) /* (jw3) */ F(spu_coh_is_reserved) F(spu_coh_notify_write_except) F(spu_drain_call) \
     F(spu_halt) F(spu_indirect_branch) F(spu_lockguard_check) F(spu_lockline_lock_mask) \
     F(spu_lockline_mask_ea) F(spu_lockline_mask_range) F(spu_lockline_unlock_mask) F(spu_lookup) \
-    F(spu_native_atomic_add32) F(spu_native_dead_ls) F(spu_native_ea_ok) F(spu_native_entry) \
+    F(spu_native_atomic_add32) F(spu_native_dead_ls) F(spu_native_ea_ok) F(spu_native_entry) F(spu_native_get) \
+    F(spu_native_get_sync) /* (cq1) job 220 */ \
     F(spu_native_register) F(spu_native_replay_begin) F(spu_native_replay_end) \
+    F(spu_native_register_ex) F(spu_native_probe) /* (se1) region natives, PS3_SPU_NATIVE_CHECK */ \
     F(spu_overlay_register_region) F(spu_overlay_register_region_at) F(spu_overlay_register_region_reloc) \
-    F(spu_overlay_register_region_reloc_sig) \
     F(spu_overlay_register_sig) F(spu_patch_find) F(spu_patch_register) F(spu_rchcnt) F(spu_rdch) \
     F(spu_rdch_raw) F(spu_register_function) F(spu_register_stack_reset_entry) \
     F(spu_resident_slot_stale) F(spu_stop) F(spu_workload_register_img) F(spu_wrch) \
     F(spu_wrch_cmd_fast) F(spu_wrch_raw) F(spu_wrch_tagupd_fast) \
-    F(rsx_pcr_list_submit) F(rsx_pcr_lists_on)
+    F(rsx_pcr_list_submit) F(rsx_pcr_list_submit_fin) F(rsx_pcr_lists_on) F(rsx_pcr_raw_on) \
+    F(rsx_pcr_mesh_alloc) F(rsx_pcr_mesh_free) F(rsx_pcr_mesh_budget) \
+    F(edge223_register) /* natives/spu/edge223_lists_native.c: job 223's mesh code */ \
+    F(ppu_hook_get) /* natives/main: a check that swaps a hook for one call */ \
+    F(inf2_gfx_ops) /* (ABI 8) natives/main: their computed state as ops to the PPU submission's recorder */ \
+    F(wc_on) F(wc_tier) F(wc_due) F(wc_enter) F(wc_leave) F(wc_promote) F(wc_peek) F(wc_serial) F(wc_alpha) F(wc_forget) F(wc_steady) /* (ABI 9) natives/main: engine/libs/game/inf2_worldclock.h */ \
+    F(inf2_xf_install) /* (ABI 9) natives/main: engine/libs/game/inf2_transforms.h */ \
+    F(inf2_tick_phase) /* (ABI 10) natives/main/phase_lists.cpp: engine/libs/game/inf2_tick.h */ \
+    F(pc_skin_on) F(pc_skin_find) /* (ABI 10) natives/spu/edge223_lists_native.c: a character's poses (pc_skin.h) */ \
+    F(pc_light_gather_wanted) /* (ABI 11) natives/main/effect_kicks.cpp: engine/libs/game/pc_light_kicks.h */ \
+    F(pc_phys_host_table) /* (ABI 11) natives/main/pc_physics*.cpp: batches on the pool, narrow phase, queries (pc_phys_host.h) */ \
+    F(pc_stat_slot) F(pc_switch_add) /* (ABI 13) every system's counters and switches: pc_stats.h */ \
+    F(pc_pose_host_table) /* (ABI 14) natives/main/pose_commands.cpp: a pose without a job (pc_pose_host.h) */ \
+    F(rsx_pcr_mesh_gen_ptr) /* (ABI 15) natives/spu/edge223_lists_native.c: mesh bytes were replaced in place (live model mods) */ \
+    F(pc_wait_host_table) /* (ABI 16) natives/main/waits.cpp: sleeping until SPU jobs are done (pc_wait_host.h) */ \
+    F(pc_city_host_table) /* (ABI 18) natives/spu: the scene walk and the draw list job ask about the static city (pc_city_inf1.h) */ \
+    F(spu_edge_vp_scales) /* (ABI 19) natives/spu: how much larger a viewport is drawn (spu_dma.h) */ \
+    F(wws_njob_register) /* (ABI 20) natives/spu/njob.h: a whole job as PC code */ \
+    F(wws_njob_differ) /* (ABI 21) natives/spu/fx_check.h: are two results the same within a module's limits */ \
+    F(rsx_wt_same) /* (ABI 22) natives/spu/anim_clip.h: is it still what I have a copy of (rsx_wtrack.h) */
 /* What the module has from the C library and the OS (Windows: the engine's own; see
  * ps3_module_libc.c, which also names any extra the shim headers declare). */
 #define PS3_MODULE_LIBC(F) \

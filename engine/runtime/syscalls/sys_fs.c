@@ -5,6 +5,8 @@
 #include "sys_fs.h"
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
+#include "../../include/ps3emu/host_write.h"
+#include "../../include/ps3emu/ps3_problems.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,12 @@ char            g_sys_fs_root[512] = ".";
 #include <stdatomic.h>
 #include <time.h>
 static _Atomic unsigned long long s_gfs_n, s_gfs_bytes, s_gfs_ns, s_gfs_max;
+/* (freeze-events) PS3_SLOWFRAME: running totals (the ones above are taken by the play log) and file opens */
+static _Atomic unsigned long long s_gfs_tot[4];
+void ps3_gfs_totals(unsigned long long out[4])
+{
+    for (int i = 0; i < 4; i++) out[i] = atomic_load_explicit(&s_gfs_tot[i], memory_order_relaxed);
+}
 unsigned long long ps3_gfs_now(void)
 {
     struct timespec ts;
@@ -49,6 +57,9 @@ void ps3_gfs_note(unsigned long long bytes, unsigned long long t0)
     atomic_fetch_add_explicit(&s_gfs_n, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_gfs_bytes, bytes, memory_order_relaxed);
     atomic_fetch_add_explicit(&s_gfs_ns, ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_gfs_tot[0], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_gfs_tot[1], bytes, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_gfs_tot[2], ns, memory_order_relaxed);
     unsigned long long m = atomic_load_explicit(&s_gfs_max, memory_order_relaxed);
     while (ns > m && !atomic_compare_exchange_weak_explicit(&s_gfs_max, &m, ns, memory_order_relaxed, memory_order_relaxed)) {}
 }
@@ -300,8 +311,13 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
  * r6 = mode (permissions, ignored on Windows)
  * r7 = arg (unused)
  * -----------------------------------------------------------------------*/
+/* (runtime/ppu/ppu_fs_install.h) the game's HDD install without the copy: another host file for a guest path that is
+ * opened to read or asked for its size. Null in a program without ppu_fs. */
+void (*g_ps3_fs_install)(const char* guest, char* host, size_t cap) = NULL;
+
 int64_t sys_fs_open(ppu_context* ctx)
 {
+    atomic_fetch_add_explicit(&s_gfs_tot[3], 1, memory_order_relaxed);   /* (freeze-events) PS3_SLOWFRAME */
     uint32_t path_addr  = LV2_ARG_PTR(ctx, 0);
     int32_t  flags      = LV2_ARG_S32(ctx, 1);
     uint32_t fd_out     = LV2_ARG_PTR(ctx, 2);
@@ -313,6 +329,8 @@ int64_t sys_fs_open(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (g_ps3_fs_install && (flags & CELL_FS_O_ACCMODE) == 0 && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND)))
+        g_ps3_fs_install(ps3_path, host_path, sizeof(host_path));
 
     { extern char* getenv(const char*); if (getenv("FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles")) {
         size_t _l = strlen(ps3_path);
@@ -488,6 +506,7 @@ static void ps3_fswatch(const char* who, const char* path, long pos, uint32_t ea
     fprintf(stderr, "[fswatch] %s '%s' file off %ld size 0x%llX got 0x%llX -> guest 0x%08X..0x%08llX lr 0x%08X\n",
             who, path ? path : "?", pos, (unsigned long long)size, (unsigned long long)got, ea, (unsigned long long)ea + size, lr);
 }
+extern void (*volatile g_ps3_io_note)(int read_done);   /* (native/main) runtime/syscalls/sys_timer.c */
 int64_t sys_fs_read(ppu_context* ctx)
 {
     int32_t  fd         = LV2_ARG_S32(ctx, 0);
@@ -509,6 +528,7 @@ int64_t sys_fs_read(ppu_context* ctx)
 #else
     long long pos_before = (long long)ftello(f->fp);
 #endif
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(2); }   /* (native/all) PS3_IO_WAIT: a read begins */
     /* The VM commits pages on first user-mode touch; a read the CRT hands to
      * the kernel (anything past its 4 KB buffer) into a still-reserved page
      * fails instead, and fread comes back short. GH3's Bink reader saw that
@@ -518,6 +538,9 @@ int64_t sys_fs_read(ppu_context* ctx)
     const unsigned long long gfs_t0 = ps3_gfs_now();
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
     ps3_gfs_note(nread, gfs_t0);
+    if (nread < (size_t)size && ferror(f->fp))          /* (short at the file's end is no failure) */
+        ps3_problem("game file", "%s: %llu of %llu bytes read at %lld", ps3_problem_file(f->path), (unsigned long long)nread,
+                    (unsigned long long)size, pos_before);
     ps3_fswatch("sys_fs_read", f->path, pos_before, buf_addr, size, nread, (uint32_t)ctx->lr);   /* (ice) */
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
@@ -544,7 +567,9 @@ int64_t sys_fs_read(ppu_context* ctx)
     /* FLOW_FSDBG: the lv2 path is what PhyreEngine titles actually use (they do
      * not go through the cellFs HLE), so PS3_FSLOG in ppu_fs.cpp never fires. */
     { extern char* getenv(const char*);
-      if (getenv("FLOW_FSDBG")) {
+      static int s_fsdbg = -1;   /* (native/main) read once: was a getenv on every read */
+      if (s_fsdbg < 0) s_fsdbg = getenv("FLOW_FSDBG") ? 1 : 0;
+      if (s_fsdbg) {
         const unsigned char* b = (const unsigned char*)buf;
         fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%lld want=%llu got=%zu"
                         " head=%02X%02X%02X%02X lr=0x%08X\n",
@@ -554,6 +579,7 @@ int64_t sys_fs_read(ppu_context* ctx)
                 (uint32_t)ctx->lr);
       } }
 
+    { void (*const n)(int) = g_ps3_io_note; if (n) n(1); }   /* (native/main) PS3_IO_WAIT: a read done */
     return CELL_OK;
 }
 
@@ -588,14 +614,16 @@ int64_t sys_fs_write(ppu_context* ctx)
     }
 
     const void* buf = vm_to_host(buf_addr);
-    size_t nwritten = fwrite(buf, 1, (size_t)size, f->fp);
-    fflush(f->fp);
+    size_t nwritten = host_write(f->fp, buf, (size_t)size);
+    if (fflush(f->fp)) nwritten = 0;
+    if (nwritten != (size_t)size)
+        ps3_problem("disk", "%s: %llu of %llu bytes written", ps3_problem_file(f->path), (unsigned long long)nwritten, (unsigned long long)size);
 
     if (nwritten_addr != 0) {
         write_be64(nwritten_addr, (uint64_t)nwritten);
     }
 
-    return CELL_OK;
+    return nwritten == (size_t)size ? CELL_OK : (int64_t)(int32_t)HOST_WRITE_ENOSPC;
 }
 
 /* ---------------------------------------------------------------------------
@@ -728,6 +756,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (g_ps3_fs_install) g_ps3_fs_install(ps3_path, host_path, sizeof(host_path));
 
     struct stat st;
 #ifdef _WIN32

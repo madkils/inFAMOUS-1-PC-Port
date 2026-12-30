@@ -1,0 +1,41 @@
+// installer.rc -- the program's icon, manifest, fonts and file properties. version.h and program.ico are made by build.py.
+#include <winver.h>
+#include "version.h"
+#pragma code_page(65001)
+
+1 ICON "program.ico"
+1 24 "installer.manifest"
+
+// the fonts, as they are (SIL Open Font License, assets\fonts\README.md); fonts.cpp reads them
+100 RCDATA "..\\..\\assets\\fonts\\ComicNeue\\ComicNeue-Regular.ttf"
+101 RCDATA "..\\..\\assets\\fonts\\ComicNeue\\ComicNeue-Bold.ttf"
+102 RCDATA "..\\..\\assets\\fonts\\Anton\\Anton-Regular.ttf"
+
+1 VERSIONINFO
+FILEVERSION PORT_VERSION_NUMBERS
+PRODUCTVERSION PORT_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Matheus Walysson (fan project)"
+            VALUE "FileDescription", "inFAMOUS Beta 2 PC, por Matheus Walysson"
+            VALUE "FileVersion", PORT_VERSION_TEXT
+            VALUE "InternalName", "inFAMOUS"
+            VALUE "LegalTrademarks", "inFAMOUS is a trademark of Sony Interactive Entertainment LLC. Not affiliated with Sony or Sucker Punch."
+            VALUE "OriginalFilename", "inFAMOUS.exe"
+            VALUE "ProductName", "inFAMOUS native PC port (unofficial fan project)"
+            VALUE "ProductVersion", PORT_VERSION_TEXT
+            VALUE "Comments", "Based on infamous-port by SamiEnazi (MIT). Source: tools/installer in the port's folder."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

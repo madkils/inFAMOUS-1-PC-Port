@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-#if defined(_MSC_VER)
+#if defined(_WIN32)              /* MinGW too: with -O1 it reads a weak object at a wrong place */
 #  define PS3_ACH_SHARED __declspec(selectany)
 #else
 #  define PS3_ACH_SHARED __attribute__((weak))
